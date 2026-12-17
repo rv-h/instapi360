@@ -3,7 +3,7 @@
 //! `delete` moves cloud items to the Insta360 recycle bin, never further. It
 //! is a dry run unless `--yes-delete` is given, takes at most five explicit ids,
 //! and every id needs evidence that a copy survives (an identical item that
-//! stays in the cloud, or a verified NAS manifest). The rules live in
+//! stays live in the cloud, or a verified NAS manifest). The rules live in
 //! [`instapi360_cloud::delete_guard`]; this module gathers the cloud data they
 //! need, prints the plan, writes the audit log and executes one id at a time,
 //! re-checking each id with fresh data right before its call and verifying the
@@ -11,10 +11,13 @@
 
 use std::collections::HashSet;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use instapi360_cloud::delete_guard::{self, CloudItem, Decision, Evidence, Manifest};
-use instapi360_cloud::{Client, FilePart, Media, MediaId, MediaPage, PageCursor, Session};
+use instapi360_cloud::{
+    redact_urls, Client, FilePart, Media, MediaId, MediaPage, PageCursor, Session,
+};
 use serde_json::json;
 
 /// The cloud calls the commands need. [`Client`] implements it; tests use a fake.
@@ -54,6 +57,8 @@ pub struct DeleteArgs {
     pub ids: Vec<String>,
     pub max: usize,
     pub manifest: Option<Manifest>,
+    /// Where the manifest came from (path and SHA-256), for the audit log.
+    pub manifest_source: Option<String>,
     pub yes_delete: bool,
 }
 
@@ -63,24 +68,68 @@ pub struct Sinks<'a> {
     pub audit: &'a mut dyn Write,
 }
 
+/// One run at a time per machine: a lock file created exclusively, removed
+/// when the run ends. Two concurrent runs could otherwise each keep the copy
+/// the other deletes.
+pub struct RunLock(PathBuf);
+
+impl RunLock {
+    pub fn acquire(path: &Path) -> Result<RunLock> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => bail!(
+                "another delete/restore run holds {} (if no run is active, a crashed run left it: remove it by hand)",
+                path.display()
+            ),
+            Err(e) => return Err(e).with_context(|| format!("creating lock {}", path.display())),
+        };
+        let _ = writeln!(f, "pid {}", std::process::id());
+        Ok(RunLock(path.to_path_buf()))
+    }
+}
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Page size for listings, and a bound on pages so a misbehaving API cannot
 /// loop forever.
 const PAGE: u32 = 100;
 const MAX_PAGES: u32 = 1000;
 
-async fn list_all<F, Fut>(fetch: F) -> Result<Vec<Media>>
+/// A whole listing, and whether it is known complete (the API's `total` was
+/// reported on every page and the items received reach it).
+#[derive(Debug)]
+struct Listing {
+    items: Vec<Media>,
+    complete: bool,
+}
+
+async fn list_all<F, Fut>(fetch: F) -> Result<Listing>
 where
     F: Fn(PageCursor) -> Fut,
     Fut: std::future::Future<Output = instapi360_cloud::Result<MediaPage>>,
 {
     let mut cursor = PageCursor::first(PAGE);
-    let mut all = Vec::new();
+    let mut items = Vec::new();
+    let mut total = None;
+    let mut every_page_total = true;
     for _ in 0..MAX_PAGES {
         let page = fetch(cursor.clone()).await?;
-        all.extend(page.items);
+        every_page_total &= page.total.is_some();
+        total = page.total.or(total);
+        items.extend(page.items);
         match page.next {
             Some(n) => cursor = n,
-            None => return Ok(all),
+            None => {
+                let complete = every_page_total && total.is_some_and(|t| items.len() as u64 >= t);
+                return Ok(Listing { items, complete });
+            }
         }
     }
     bail!("listing did not end after {MAX_PAGES} pages")
@@ -106,7 +155,8 @@ fn candidates<'a>(listing: &'a [Media], targets: &[MediaId]) -> Vec<&'a Media> {
         .collect()
 }
 
-/// Resolve the files (names, sizes, MD5s) of each listed item.
+/// Resolve the files (names, sizes, MD5s) of each listed item and cross-check
+/// them against the listing's own file names.
 async fn resolve<O: CloudOps>(ops: &O, s: &Session, items: &[&Media]) -> Result<Vec<CloudItem>> {
     let mut out = Vec::with_capacity(items.len());
     for m in items {
@@ -114,17 +164,35 @@ async fn resolve<O: CloudOps>(ops: &O, s: &Session, items: &[&Media]) -> Result<
             .parts(s, &m.id)
             .await
             .with_context(|| format!("resolving files of {}", m.id))?;
-        out.push(CloudItem::from_parts(m.id.clone(), m.name.clone(), &parts));
+        out.push(
+            CloudItem::from_parts(m.id.clone(), m.name.clone(), &parts)
+                .check_listed(m.parts.iter().map(|p| p.file_name.as_str())),
+        );
     }
     Ok(out)
 }
 
-/// Gather fresh cloud data for `targets` and their possible duplicates.
+async fn bin_ids<O: CloudOps>(ops: &O, s: &Session) -> Result<HashSet<MediaId>> {
+    let bin = list_all(|c| ops.recycle_page(s, c))
+        .await
+        .context("listing the recycle bin")?;
+    Ok(bin.items.into_iter().map(|m| m.id).collect())
+}
+
+/// Gather fresh cloud data for `targets` and their possible duplicates. Items
+/// that are in the recycle bin never count, even if a lagging listing still
+/// shows them as live.
 async fn gather<O: CloudOps>(ops: &O, s: &Session, targets: &[MediaId]) -> Result<Vec<CloudItem>> {
     let listing = list_all(|c| ops.list_page(s, c))
         .await
         .context("listing cloud media")?;
-    resolve(ops, s, &candidates(&listing, targets)).await
+    let bin = bin_ids(ops, s).await?;
+    let live: Vec<Media> = listing
+        .items
+        .into_iter()
+        .filter(|m| !bin.contains(&m.id))
+        .collect();
+    resolve(ops, s, &candidates(&live, targets)).await
 }
 
 fn now_utc() -> String {
@@ -141,10 +209,18 @@ fn audit(sink: &mut dyn Write, event: &str, d: Option<&Decision>, detail: &str) 
         "name": d.and_then(|d| d.name.clone()),
         "files": d.map(|d| &d.files),
         "evidence": d.and_then(|d| d.verdict.as_ref().ok().map(|e| e.to_string())),
-        "detail": detail,
+        "detail": redact_urls(detail),
     });
     writeln!(sink, "{line}").context("writing the audit log")?;
     sink.flush().context("flushing the audit log")
+}
+
+/// Audit on a path that is already failing: report a log failure on stderr
+/// rather than hide it behind the original error.
+fn audit_or_warn(sink: &mut dyn Write, event: &str, d: Option<&Decision>, detail: &str) {
+    if let Err(e) = audit(sink, event, d, detail) {
+        eprintln!("warning: could not write `{event}` to the audit log: {e:#}");
+    }
 }
 
 fn print_decision(out: &mut dyn Write, d: &Decision, dry: bool) -> Result<()> {
@@ -169,65 +245,6 @@ fn print_decision(out: &mut dyn Write, d: &Decision, dry: bool) -> Result<()> {
     Ok(())
 }
 
-/// Run `delete`. Returns the ids moved to the recycle bin (empty on a dry run).
-pub async fn run_delete<O: CloudOps>(
-    ops: &O,
-    s: &Session,
-    args: &DeleteArgs,
-    sinks: Sinks<'_>,
-) -> Result<Vec<MediaId>> {
-    let Sinks { out, audit: log } = sinks;
-    let targets = delete_guard::validate_ids(&args.ids, args.max).map_err(|e| anyhow!("{e}"))?;
-    let cloud = gather(ops, s, &targets).await?;
-    let plan = delete_guard::plan(&targets, &cloud, args.manifest.as_ref());
-    let dry = !args.yes_delete;
-
-    for d in &plan.decisions {
-        print_decision(out, d, dry)?;
-        audit(log, if dry { "dry_run" } else { "planned" }, Some(d), "")?;
-    }
-    if !plan.approved() {
-        bail!("refused: nothing was deleted (every id needs evidence; see REFUSED above)");
-    }
-    if dry {
-        writeln!(out, "DRY RUN: nothing was deleted. Add --yes-delete to move these {} item(s) to the recycle bin.", targets.len())?;
-        return Ok(Vec::new());
-    }
-
-    let mut done = Vec::new();
-    for id in &targets {
-        // Fresh data right before the call: the plan may be stale.
-        let fresh = gather(ops, s, std::slice::from_ref(id)).await?;
-        let d = delete_guard::recheck(id, &fresh, &targets, args.manifest.as_ref());
-        if let Err(r) = &d.verdict {
-            audit(log, "refused_on_recheck", Some(&d), &r.to_string())?;
-            bail!(
-                "{id} refused on re-check ({r}); stopped. Recycled so far: {}",
-                ids_text(&done)
-            );
-        }
-        audit(log, "intent", Some(&d), "to_recycle")?;
-        if let Err(e) = ops.recycle(s, id).await {
-            audit(log, "failed", Some(&d), &e.to_string())?;
-            bail!(
-                "recycling {id} failed ({e}); stopped. Recycled so far: {}",
-                ids_text(&done)
-            );
-        }
-        audit(log, "recycled", Some(&d), "")?;
-        done.push(id.clone());
-        verify(ops, s, &d).await.inspect_err(|e| {
-            let _ = audit(log, "verify_failed", Some(&d), &e.to_string());
-        })?;
-        audit(log, "verified", Some(&d), "")?;
-        writeln!(
-            out,
-            "recycled {id} (restorable with `instapi360 restore {id}`)"
-        )?;
-    }
-    Ok(done)
-}
-
 fn ids_text(v: &[MediaId]) -> String {
     if v.is_empty() {
         "none".into()
@@ -239,39 +256,172 @@ fn ids_text(v: &[MediaId]) -> String {
     }
 }
 
-/// After a recycle: the id is in the recycle bin and no longer listed, and the
-/// kept copy (sibling evidence) still resolves with the same files.
-async fn verify<O: CloudOps>(ops: &O, s: &Session, d: &Decision) -> Result<()> {
-    let bin = list_all(|c| ops.recycle_page(s, c))
-        .await
-        .context("listing the recycle bin")?;
-    if !bin.iter().any(|m| m.id == d.id) {
+/// Run `delete`. Returns the ids moved to the recycle bin (empty on a dry run).
+pub async fn run_delete<O: CloudOps>(
+    ops: &O,
+    s: &Session,
+    args: &DeleteArgs,
+    sinks: Sinks<'_>,
+) -> Result<Vec<MediaId>> {
+    let Sinks { out, audit: log } = sinks;
+    let targets = delete_guard::validate_ids(&args.ids, args.max).map_err(|e| anyhow!("{e}"))?;
+    let dry = !args.yes_delete;
+    audit(
+        log,
+        "run_start",
+        None,
+        &json!({
+            "ids": ids_text(&targets),
+            "yes_delete": args.yes_delete,
+            "max": args.max,
+            "manifest": args.manifest_source,
+        })
+        .to_string(),
+    )?;
+    let cloud = gather(ops, s, &targets).await.inspect_err(|e| {
+        audit_or_warn(log, "gather_failed", None, &format!("{e:#}"));
+    })?;
+    let plan = delete_guard::plan(&targets, &cloud, args.manifest.as_ref());
+
+    for d in &plan.decisions {
+        print_decision(out, d, dry)?;
+        audit(log, if dry { "dry_run" } else { "planned" }, Some(d), "")?;
+    }
+    if !plan.approved() {
+        bail!("refused: nothing was deleted (every id needs evidence; see REFUSED above)");
+    }
+    if dry {
+        writeln!(
+            out,
+            "DRY RUN: nothing was deleted. Add --yes-delete to move these {} item(s) to the recycle bin.",
+            targets.len()
+        )?;
+        return Ok(Vec::new());
+    }
+
+    let mut done = Vec::new();
+    for id in &targets {
+        // Fresh data right before the call: the plan may be stale.
+        let fresh = match gather(ops, s, std::slice::from_ref(id)).await {
+            Ok(f) => f,
+            Err(e) => {
+                audit_or_warn(log, "recheck_failed", None, &format!("{id}: {e:#}"));
+                return Err(e.context(format!(
+                    "re-checking {id}; stopped. Recycled so far: {}",
+                    ids_text(&done)
+                )));
+            }
+        };
+        let d = delete_guard::recheck(id, &fresh, &targets, args.manifest.as_ref());
+        if let Err(r) = &d.verdict {
+            audit(log, "refused_on_recheck", Some(&d), &r.to_string())?;
+            bail!(
+                "{id} refused on re-check ({r}); stopped. Recycled so far: {}",
+                ids_text(&done)
+            );
+        }
+        audit(log, "intent", Some(&d), "to_recycle")?;
+        if let Err(e) = ops.recycle(s, id).await {
+            audit_or_warn(log, "failed", Some(&d), &e.to_string());
+            bail!(
+                "recycling {id} failed ({}); stopped. Recycled so far: {}",
+                redact_urls(&e.to_string()),
+                ids_text(&done)
+            );
+        }
+        audit(log, "recycled", Some(&d), "")?;
+        done.push(id.clone());
+        if let Err(e) = verify(ops, s, &d, log).await {
+            audit_or_warn(log, "verify_failed", Some(&d), &format!("{e:#}"));
+            return Err(e);
+        }
+        audit(log, "verified", Some(&d), "")?;
+        writeln!(
+            out,
+            "recycled {id}: restorable with `instapi360 restore {id}` until Insta360 purges the recycle bin (retention period unknown)"
+        )?;
+    }
+    Ok(done)
+}
+
+/// After a recycle: the id is in the recycle bin; the kept copy (sibling
+/// evidence) is live, outside the bin and has the same files, or else the
+/// recycled id is restored at once; and the id is gone from a complete listing.
+async fn verify<O: CloudOps>(
+    ops: &O,
+    s: &Session,
+    d: &Decision,
+    log: &mut dyn Write,
+) -> Result<()> {
+    let bin = bin_ids(ops, s).await?;
+    if !bin.contains(&d.id) {
         bail!("{} is not in the recycle bin after the call; stopped", d.id);
     }
     let listing = list_all(|c| ops.list_page(s, c))
         .await
         .context("listing cloud media")?;
-    if listing.iter().any(|m| m.id == d.id) {
-        bail!("{} is still listed after the call; stopped", d.id);
-    }
     if let Ok(Evidence::CloudSibling { kept }) = &d.verdict {
-        let parts = ops
-            .parts(s, kept)
-            .await
-            .with_context(|| format!("kept copy {kept} no longer resolves; stopped"))?;
-        let k = CloudItem::from_parts(kept.clone(), "", &parts);
-        let mut a = k.files.clone();
-        let mut b = d.files.clone();
-        a.sort();
-        b.sort();
-        if a != b {
-            bail!("kept copy {kept} no longer matches; stopped");
+        if let Err(why) = kept_intact(ops, s, kept, d, &listing, &bin).await {
+            audit_or_warn(log, "kept_copy_lost", Some(d), &why);
+            match ops.recover(s, &d.id).await {
+                Ok(()) => {
+                    audit_or_warn(log, "restored", Some(d), "automatic: kept copy not intact");
+                    bail!("{why}; {} was restored from the recycle bin; stopped", d.id);
+                }
+                Err(e) => {
+                    audit_or_warn(log, "restore_failed", Some(d), &e.to_string());
+                    bail!(
+                        "{why}; restoring {} FAILED ({}): restore it with `instapi360 restore {}`",
+                        d.id,
+                        redact_urls(&e.to_string()),
+                        d.id
+                    );
+                }
+            }
         }
+    }
+    if !listing.complete {
+        bail!("{} is in the recycle bin, but the cloud listing came back incomplete, so its removal from the listing can't be confirmed; stopped", d.id);
+    }
+    if listing.items.iter().any(|m| m.id == d.id) {
+        bail!("{} is still listed after the call; stopped", d.id);
     }
     Ok(())
 }
 
-/// Run `restore`: move explicit ids back out of the recycle bin.
+async fn kept_intact<O: CloudOps>(
+    ops: &O,
+    s: &Session,
+    kept: &MediaId,
+    d: &Decision,
+    listing: &Listing,
+    bin: &HashSet<MediaId>,
+) -> std::result::Result<(), String> {
+    if bin.contains(kept) {
+        return Err(format!("kept copy {kept} is in the recycle bin"));
+    }
+    if !listing.items.iter().any(|m| &m.id == kept) {
+        return Err(format!("kept copy {kept} is not in the cloud listing"));
+    }
+    let parts = ops.parts(s, kept).await.map_err(|e| {
+        format!(
+            "kept copy {kept} no longer resolves ({})",
+            redact_urls(&e.to_string())
+        )
+    })?;
+    let k = CloudItem::from_parts(kept.clone(), "", &parts);
+    let mut a = k.files.clone();
+    let mut b = d.files.clone();
+    a.sort();
+    b.sort();
+    if a != b {
+        return Err(format!("kept copy {kept} no longer matches"));
+    }
+    Ok(())
+}
+
+/// Run `restore`: move explicit ids back out of the recycle bin, then check
+/// each is live and out of the bin.
 pub async fn run_restore<O: CloudOps>(
     ops: &O,
     s: &Session,
@@ -289,9 +439,18 @@ pub async fn run_restore<O: CloudOps>(
             verdict: Err(delete_guard::Refusal::NoEvidence),
         };
         audit(log, "restore_intent", Some(&d), "recover")?;
-        ops.recover(s, id)
+        if let Err(e) = ops.recover(s, id).await {
+            audit_or_warn(log, "restore_failed", Some(&d), &e.to_string());
+            bail!("restoring {id} failed ({})", redact_urls(&e.to_string()));
+        }
+        let bin = bin_ids(ops, s).await?;
+        let listing = list_all(|c| ops.list_page(s, c))
             .await
-            .with_context(|| format!("restoring {id}"))?;
+            .context("listing cloud media")?;
+        if bin.contains(id) || !listing.items.iter().any(|m| &m.id == id) {
+            audit_or_warn(log, "restore_failed", Some(&d), "not live after the call");
+            bail!("{id} is not back in the cloud listing (or still in the recycle bin) after the call");
+        }
         audit(log, "restored", Some(&d), "")?;
         writeln!(out, "restored {id}")?;
     }
@@ -303,10 +462,10 @@ pub async fn run_recycle_bin<O: CloudOps>(ops: &O, s: &Session, out: &mut dyn Wr
     let bin = list_all(|c| ops.recycle_page(s, c))
         .await
         .context("listing the recycle bin")?;
-    for m in &bin {
+    for m in &bin.items {
         writeln!(out, "{}\t{}\t{}", m.id, m.size_original, m.name)?;
     }
-    writeln!(out, "{} item(s) in the recycle bin", bin.len())?;
+    writeln!(out, "{} item(s) in the recycle bin", bin.items.len())?;
     Ok(())
 }
 
@@ -331,6 +490,14 @@ mod tests {
         recycle_does_nothing: bool,
         /// Change the kept copy's files during the run (after first gather).
         mutate_after_parts_calls: Option<(usize, String)>,
+        /// The live listing still shows items that are in the bin.
+        lagging_listing: bool,
+        /// The listing reports a larger total than it returns.
+        short_listing: bool,
+        /// A concurrent actor recycles this id when the first recycle happens.
+        concurrent_recycle: Option<String>,
+        recover_does_nothing: bool,
+        fail_recover: bool,
     }
 
     fn part(n: &str, size: u64, md5: Option<&str>) -> FilePart {
@@ -378,6 +545,12 @@ mod tests {
             );
             f
         }
+        fn move_to_bin(&self, id: &MediaId) {
+            let mut live = self.live.borrow_mut();
+            if let Some(i) = live.iter().position(|m| &m.id == id) {
+                self.bin.borrow_mut().push(live.remove(i));
+            }
+        }
         fn recycles(&self) -> Vec<String> {
             self.calls
                 .borrow()
@@ -389,9 +562,10 @@ mod tests {
     }
 
     fn page(items: Vec<Media>) -> MediaPage {
+        let total = Some(items.len() as u64);
         MediaPage {
             items,
-            total: None,
+            total,
             next: None,
         }
     }
@@ -403,7 +577,15 @@ mod tests {
             _: PageCursor,
         ) -> instapi360_cloud::Result<MediaPage> {
             self.calls.borrow_mut().push("list".into());
-            Ok(page(self.live.borrow().clone()))
+            let mut items = self.live.borrow().clone();
+            if self.lagging_listing {
+                items.extend(self.bin.borrow().iter().cloned());
+            }
+            let mut p = page(items);
+            if self.short_listing {
+                p.total = p.total.map(|t| t + 1);
+            }
+            Ok(p)
         }
         async fn parts(
             &self,
@@ -439,14 +621,27 @@ mod tests {
                 });
             }
             if !self.recycle_does_nothing {
-                let mut live = self.live.borrow_mut();
-                let i = live.iter().position(|m| &m.id == id).unwrap();
-                self.bin.borrow_mut().push(live.remove(i));
+                self.move_to_bin(id);
+                if let Some(other) = &self.concurrent_recycle {
+                    self.move_to_bin(&MediaId(other.clone()));
+                }
             }
             Ok(())
         }
         async fn recover(&self, _: &Session, id: &MediaId) -> instapi360_cloud::Result<()> {
             self.calls.borrow_mut().push(format!("recover {id}"));
+            if self.fail_recover {
+                return Err(Error::Api {
+                    code: 500,
+                    message: "nope https://cdn/x?Signature=SECRET".into(),
+                });
+            }
+            if !self.recover_does_nothing {
+                let mut bin = self.bin.borrow_mut();
+                if let Some(i) = bin.iter().position(|m| &m.id == id) {
+                    self.live.borrow_mut().push(bin.remove(i));
+                }
+            }
             Ok(())
         }
         async fn recycle_page(
@@ -463,6 +658,7 @@ mod tests {
             ids: ids.iter().map(|s| s.to_string()).collect(),
             max: 5,
             manifest: None,
+            manifest_source: None,
             yes_delete: yes,
         }
     }
@@ -516,7 +712,7 @@ mod tests {
             !r.out.contains("sig=S"),
             "signed URLs must never be printed"
         );
-        assert_eq!(events(&r), vec!["dry_run"]);
+        assert_eq!(events(&r), vec!["run_start", "dry_run"]);
     }
 
     #[tokio::test]
@@ -527,10 +723,10 @@ mod tests {
         assert_eq!(f.recycles(), vec!["recycle dupe"]);
         assert_eq!(
             events(&r),
-            vec!["planned", "intent", "recycled", "verified"]
+            vec!["run_start", "planned", "intent", "recycled", "verified"]
         );
-        assert_eq!(r.audit[1]["media_id"], "dupe");
-        assert!(r.audit[1]["files"][0]["md5"].is_string());
+        assert_eq!(r.audit[2]["media_id"], "dupe");
+        assert!(r.audit[2]["files"][0]["md5"].is_string());
         assert!(r.out.contains("instapi360 restore dupe"));
         assert!(f.live.borrow().iter().any(|m| m.id.0 == "keep"));
     }
@@ -599,7 +795,7 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Recycled so far: none"));
-        assert_eq!(events(&r), vec!["planned", "intent", "failed"]);
+        assert_eq!(events(&r), vec!["run_start", "planned", "intent", "failed"]);
     }
 
     #[tokio::test]
@@ -634,7 +830,10 @@ mod tests {
             .to_string()
             .contains("refused on re-check"));
         assert!(f.recycles().is_empty());
-        assert_eq!(events(&r), vec!["planned", "refused_on_recheck"]);
+        assert_eq!(
+            events(&r),
+            vec!["run_start", "planned", "refused_on_recheck"]
+        );
     }
 
     #[tokio::test]
@@ -649,7 +848,7 @@ mod tests {
         );
         let r = run(&f, a).await;
         assert_eq!(*r.res.as_ref().unwrap(), vec![MediaId("other".into())]);
-        assert!(r.audit[0]["evidence"].as_str().unwrap().contains("NAS"));
+        assert!(r.audit[1]["evidence"].as_str().unwrap().contains("NAS"));
     }
 
     #[tokio::test]
@@ -683,6 +882,12 @@ mod tests {
     async fn restore_and_bin_listing() {
         let f = Fake::dupes();
         run(&f, args(&["dupe"], true)).await.res.unwrap();
+        let mut bin_out = Vec::new();
+        run_recycle_bin(&f, &Session::from_token("t"), &mut bin_out)
+            .await
+            .unwrap();
+        let b = String::from_utf8(bin_out).unwrap();
+        assert!(b.contains("dupe") && b.contains("1 item(s)"));
         let (mut out, mut log) = (Vec::new(), Vec::new());
         run_restore(
             &f,
@@ -713,7 +918,229 @@ mod tests {
             .await
             .unwrap();
         let s = String::from_utf8(out).unwrap();
-        assert!(s.contains("dupe") && s.contains("1 item(s)"));
+        assert!(s.contains("0 item(s)"));
+        assert!(f.live.borrow().iter().any(|m| m.id.0 == "dupe"));
+    }
+
+    async fn restore(f: &Fake, ids: &[&str]) -> (Result<()>, String) {
+        let (mut out, mut log) = (Vec::new(), Vec::new());
+        let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+        let res = run_restore(
+            f,
+            &Session::from_token("t"),
+            &ids,
+            Sinks {
+                out: &mut out,
+                audit: &mut log,
+            },
+        )
+        .await;
+        (res, String::from_utf8(log).unwrap())
+    }
+
+    #[tokio::test]
+    async fn restore_that_does_nothing_is_reported() {
+        let f = Fake {
+            recover_does_nothing: true,
+            ..Fake::dupes()
+        };
+        run(&f, args(&["dupe"], true)).await.res.unwrap();
+        let (res, log) = restore(&f, &["dupe"]).await;
+        assert!(res.unwrap_err().to_string().contains("not back"));
+        assert!(log.contains("restore_failed"));
+        assert!(!log.contains("\"restored\""));
+    }
+
+    #[tokio::test]
+    async fn restore_api_error_is_logged_without_urls() {
+        let f = Fake {
+            fail_recover: true,
+            ..Fake::dupes()
+        };
+        let (res, log) = restore(&f, &["dupe"]).await;
+        let e = res.unwrap_err().to_string();
+        assert!(
+            !e.contains("Signature") && !log.contains("Signature"),
+            "{e} / {log}"
+        );
+        assert!(log.contains("restore_failed"));
+    }
+
+    #[tokio::test]
+    async fn kept_copy_already_in_bin_is_never_evidence() {
+        // Run 1 recycled `keep`; a lagging listing still shows it as live.
+        let f = Fake {
+            lagging_listing: true,
+            ..Fake::dupes()
+        };
+        f.move_to_bin(&MediaId("keep".into()));
+        let r = run(&f, args(&["dupe"], true)).await;
+        assert!(r.res.is_err());
+        assert!(f.recycles().is_empty());
+        assert!(r.out.contains("REFUSED  dupe"), "{}", r.out);
+    }
+
+    #[tokio::test]
+    async fn kept_copy_recycled_concurrently_is_restored_at_once() {
+        let f = Fake {
+            concurrent_recycle: Some("keep".into()),
+            ..Fake::dupes()
+        };
+        let r = run(&f, args(&["dupe"], true)).await;
+        let e = r.res.as_ref().unwrap_err().to_string();
+        assert!(e.contains("was restored"), "{e}");
+        assert!(f.calls.borrow().contains(&"recover dupe".to_string()));
+        assert!(f.live.borrow().iter().any(|m| m.id.0 == "dupe"));
+        let ev = events(&r);
+        assert!(
+            ev.contains(&"kept_copy_lost".to_string()) && ev.contains(&"restored".to_string()),
+            "{ev:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_automatic_restore_says_so() {
+        let f = Fake {
+            concurrent_recycle: Some("keep".into()),
+            fail_recover: true,
+            ..Fake::dupes()
+        };
+        let r = run(&f, args(&["dupe"], true)).await;
+        let e = r.res.as_ref().unwrap_err().to_string();
+        assert!(
+            e.contains("FAILED") && e.contains("instapi360 restore dupe"),
+            "{e}"
+        );
+        assert!(!e.contains("Signature"));
+        assert!(events(&r).contains(&"restore_failed".to_string()));
+    }
+
+    #[tokio::test]
+    async fn incomplete_listing_fails_verification() {
+        let f = Fake {
+            short_listing: true,
+            ..Fake::dupes()
+        };
+        let r = run(&f, args(&["dupe"], true)).await;
+        assert!(r
+            .res
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("incomplete"));
+        assert_eq!(events(&r).last().unwrap(), "verify_failed");
+    }
+
+    #[tokio::test]
+    async fn dropped_file_in_resolve_refuses() {
+        // The listing names two files, resolve returns one, and the sibling
+        // holds only that one: not a duplicate.
+        let f = Fake::default();
+        let one = vec![part("VID_3_00_001.insv", 9, Some(A))];
+        f.add("t", "VID_3_00_001.insv", one.clone());
+        f.live.borrow_mut()[0]
+            .parts
+            .push(part("VID_3_10_001.insv", 0, None));
+        f.add("k", "VID_3_00_001.insv", one);
+        let r = run(&f, args(&["t"], true)).await;
+        assert!(r.res.is_err());
+        assert!(f.recycles().is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_start_records_the_options() {
+        let f = Fake::dupes();
+        let mut a = args(&["dupe"], false);
+        a.manifest_source = Some("m.json sha256 abc".into());
+        let r = run(&f, a).await;
+        let d = r.audit[0]["detail"].as_str().unwrap();
+        assert!(
+            d.contains("\"yes_delete\":false")
+                && d.contains("m.json sha256 abc")
+                && d.contains("\"max\":5"),
+            "{d}"
+        );
+    }
+
+    /// Accepts `n` lines, then fails every write.
+    struct FailAfter(usize, Vec<u8>);
+    impl Write for FailAfter {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err(std::io::Error::other("disk full"));
+            }
+            if b.contains(&b'\n') {
+                self.0 -= 1;
+            }
+            self.1.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_failure_after_the_call_stops_the_run() {
+        // run_start, planned and intent are written; `recycled` fails.
+        let f = Fake::dupes();
+        let mut out = Vec::new();
+        let mut log = FailAfter(3, Vec::new());
+        let res = run_delete(
+            &f,
+            &Session::from_token("t"),
+            &args(&["dupe"], true),
+            Sinks {
+                out: &mut out,
+                audit: &mut log,
+            },
+        )
+        .await;
+        assert!(res.unwrap_err().to_string().contains("audit"));
+        assert_eq!(f.recycles(), vec!["recycle dupe"]);
+        // And a warning path that cannot write still returns the real error.
+        let f = Fake {
+            fail_recycle: true,
+            ..Fake::dupes()
+        };
+        let mut log = FailAfter(3, Vec::new());
+        let res = run_delete(
+            &f,
+            &Session::from_token("t"),
+            &args(&["dupe"], true),
+            Sinks {
+                out: &mut out,
+                audit: &mut log,
+            },
+        )
+        .await;
+        assert!(res
+            .unwrap_err()
+            .to_string()
+            .contains("recycling dupe failed"));
+    }
+
+    #[test]
+    fn run_lock_is_exclusive_and_released() {
+        let dir = std::env::temp_dir().join(format!("instapi360-lock-{}", std::process::id()));
+        let p = dir.join("sub").join("delete.lock");
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let _a = RunLock::acquire(&p).unwrap();
+            let e = RunLock::acquire(&p).err().unwrap().to_string();
+            assert!(e.contains("another delete/restore run"), "{e}");
+        }
+        assert!(!p.exists());
+        drop(RunLock::acquire(&p).unwrap());
+        // A path that can't be created is a plain error, not "another run".
+        let file = dir.join("plain-file");
+        std::fs::write(&file, b"x").unwrap();
+        let e = RunLock::acquire(&file.join("x").join("delete.lock"))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(!e.contains("another"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

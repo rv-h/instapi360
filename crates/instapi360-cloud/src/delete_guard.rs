@@ -141,6 +141,10 @@ pub struct CloudItem {
     pub id: MediaId,
     pub name: String,
     pub files: Vec<Fingerprint>,
+    /// `false` when the resolved files disagree with the listing's file names
+    /// (a file was dropped or added between the two answers). Such an item
+    /// can be neither deleted on sibling evidence nor serve as the kept copy.
+    pub consistent: bool,
 }
 
 impl CloudItem {
@@ -150,14 +154,30 @@ impl CloudItem {
             id,
             name: name.into(),
             files: parts.iter().map(Fingerprint::from_part).collect(),
+            consistent: true,
         }
+    }
+
+    /// Cross-check against the file names the listing gave for this item. An
+    /// empty `listed` (the listing had no names) checks nothing.
+    pub fn check_listed<'a>(mut self, listed: impl IntoIterator<Item = &'a str>) -> Self {
+        let listed: BTreeSet<&str> = listed.into_iter().collect();
+        if !listed.is_empty() {
+            let resolved: BTreeSet<&str> =
+                self.files.iter().map(|f| f.file_name.as_str()).collect();
+            self.consistent &= resolved == listed;
+        }
+        self
     }
 
     /// The set of files, or `None` if any file lacks an MD5 or there are none,
     /// in which case the item can be neither deleted on sibling evidence nor
     /// serve as the kept copy.
     fn full_set(&self) -> Option<BTreeSet<Fingerprint>> {
-        if self.files.is_empty() || self.files.iter().any(|f| f.md5.is_none()) {
+        if !self.consistent
+            || self.files.is_empty()
+            || self.files.iter().any(|f| f.md5.is_none() || f.size == 0)
+        {
             return None;
         }
         let set: BTreeSet<_> = self.files.iter().cloned().collect();
@@ -248,7 +268,8 @@ impl fmt::Display for Evidence {
 pub enum Refusal {
     /// The id is not in the cloud listing.
     NotFound,
-    /// The cloud reported no files, or a file without an MD5.
+    /// The cloud reported no files, a file without an MD5 or size, or files
+    /// that disagree with its own listing.
     IncompleteChecksums,
     /// No sibling matched and the manifest has no entry for the id.
     NoEvidence,
@@ -271,7 +292,10 @@ impl fmt::Display for Refusal {
         match self {
             Refusal::NotFound => write!(f, "not found in the cloud listing"),
             Refusal::IncompleteChecksums => {
-                write!(f, "the cloud gave no files or a file without an MD5")
+                write!(
+                    f,
+                    "the cloud gave no files, a file without an MD5 or size, or files that disagree with its listing"
+                )
             }
             Refusal::NoEvidence => write!(
                 f,
@@ -489,6 +513,7 @@ mod tests {
             id: id(i),
             name: "VID_1_00_001.insv".into(),
             files,
+            consistent: true,
         }
     }
     fn dup() -> Vec<Fingerprint> {
@@ -673,6 +698,37 @@ mod tests {
     }
 
     #[test]
+    fn zero_size_or_listing_mismatch_refuses() {
+        let mut z = dup();
+        z[1].size = 0;
+        let cloud = vec![item("t", z.clone()), item("k", z)];
+        assert_eq!(
+            plan(&[id("t")], &cloud, None).decisions[0].verdict,
+            Err(Refusal::IncompleteChecksums)
+        );
+        // Listing says two files; resolve returned one (a file was dropped).
+        let one = dup()[..1].to_vec();
+        let t = item("t", one.clone()).check_listed(["VID_1_00_001.insv", "LRV_1_01_001.lrv"]);
+        assert!(!t.consistent);
+        let cloud = vec![t, item("k", one.clone())];
+        assert_eq!(
+            plan(&[id("t")], &cloud, None).decisions[0].verdict,
+            Err(Refusal::IncompleteChecksums)
+        );
+        // An inconsistent sibling can't be the kept copy either.
+        let k = item("k", dup()).check_listed(["VID_1_00_001.insv"]);
+        let cloud = vec![item("t", dup()), k];
+        assert!(!plan(&[id("t")], &cloud, None).approved());
+        // Matching or absent listing names keep it consistent.
+        assert!(
+            item("t", dup())
+                .check_listed(["LRV_1_01_001.lrv", "VID_1_00_001.insv"])
+                .consistent
+        );
+        assert!(item("t", dup()).check_listed([]).consistent);
+    }
+
+    #[test]
     fn invalid_md5_counts_as_missing() {
         assert_eq!(normalise_md5(Some("abc")), None);
         assert_eq!(normalise_md5(Some(&"z".repeat(32))), None);
@@ -700,6 +756,7 @@ mod tests {
             id: id("t"),
             name: "solo".into(),
             files: dup(),
+            consistent: true,
         }];
         let p = plan(&[id("nope"), id("t")], &cloud, None);
         assert_eq!(p.decisions[0].verdict, Err(Refusal::NotFound));
@@ -767,6 +824,7 @@ mod tests {
             id: id("t"),
             name: "solo".into(),
             files: dup(),
+            consistent: true,
         }];
         let m = manifest_for(
             "t",
@@ -798,6 +856,7 @@ mod tests {
             id: id("t"),
             name: "solo".into(),
             files: dup(),
+            consistent: true,
         }];
         let cases: Vec<(Manifest, &str)> = vec![
             (
@@ -885,6 +944,7 @@ mod tests {
             id: id("t"),
             name: "solo".into(),
             files: dup(),
+            consistent: true,
         }];
         let m = manifest_for("other", &[("VID_1_00_001.insv", 100, A, true)]);
         assert_eq!(

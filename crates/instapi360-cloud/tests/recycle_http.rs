@@ -1,77 +1,10 @@
 //! The recycle-bin endpoints against a local fake server: exact method, path,
 //! body and headers, and how error envelopes surface. No real host is called.
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
-use std::sync::mpsc;
-use std::thread;
+mod common;
+use common::fake;
 
 use instapi360_cloud::{Client, ClientConfig, EditAction, MediaId, PageCursor, Region, Session};
-
-/// One captured request.
-#[derive(Debug)]
-struct Seen {
-    request_line: String,
-    headers: Vec<(String, String)>,
-    body: String,
-}
-
-impl Seen {
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    }
-}
-
-/// Serve the given (status, body) replies in order, one per connection, and
-/// report each request seen. Returns the base URL.
-fn fake(replies: Vec<(u16, &'static str)>) -> (String, mpsc::Receiver<Seen>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        for (status, body) in replies {
-            let (stream, _) = listener.accept().unwrap();
-            let mut r = BufReader::new(stream.try_clone().unwrap());
-            let mut request_line = String::new();
-            r.read_line(&mut request_line).unwrap();
-            let mut headers = Vec::new();
-            let mut len = 0usize;
-            loop {
-                let mut line = String::new();
-                r.read_line(&mut line).unwrap();
-                let line = line.trim_end().to_string();
-                if line.is_empty() {
-                    break;
-                }
-                let (k, v) = line.split_once(':').unwrap();
-                let (k, v) = (k.trim().to_string(), v.trim().to_string());
-                if k.eq_ignore_ascii_case("content-length") {
-                    len = v.parse().unwrap();
-                }
-                headers.push((k, v));
-            }
-            let mut buf = vec![0u8; len];
-            r.read_exact(&mut buf).unwrap();
-            tx.send(Seen {
-                request_line: request_line.trim_end().to_string(),
-                headers,
-                body: String::from_utf8(buf).unwrap(),
-            })
-            .unwrap();
-            let mut w = stream;
-            write!(
-                w,
-                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
-        }
-    });
-    (base, rx)
-}
 
 fn client(base: &str) -> Client {
     Client::with_hosts(ClientConfig::windows(Region::Us), base, base).unwrap()
@@ -144,6 +77,54 @@ async fn non_json_reply_is_an_error() {
         .recycle_media(&session(), &MediaId("m1".into()))
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn mutating_calls_need_explicit_success() {
+    // A JSON body without `code`, or a non-2xx status, is never success.
+    for (status, body) in [
+        (200, "{}"),
+        (200, r#"{"status":500,"error":"Internal"}"#),
+        (500, r#"{"code":0}"#),
+        (404, r#"{"code":0,"msg":"ok"}"#),
+    ] {
+        let (base, _rx) = fake(vec![(status, body)]);
+        let r = client(&base)
+            .recycle_media(&session(), &MediaId("m1".into()))
+            .await;
+        assert!(r.is_err(), "{status} {body} was read as success");
+        let (base, _rx) = fake(vec![(status, body)]);
+        assert!(client(&base)
+            .recover_media(&session(), &MediaId("m1".into()))
+            .await
+            .is_err());
+    }
+}
+
+#[tokio::test]
+async fn error_text_never_carries_signed_urls() {
+    let (base, _rx) = fake(vec![(
+        502,
+        r#"<html>see https://cdn.example/x.insv?Expires=1&Signature=SECRET</html>"#,
+    )]);
+    let e = client(&base)
+        .recycle_media(&session(), &MediaId("m1".into()))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(!e.contains("SECRET"), "{e}");
+    assert!(e.contains("<url>"), "{e}");
+}
+
+#[tokio::test]
+async fn reads_stay_lenient_about_a_missing_code() {
+    // Listing keeps its old behaviour: no `code` with data is fine.
+    let (base, _rx) = fake(vec![(200, r#"{"data":{"list":[],"total":0}}"#)]);
+    let page = client(&base)
+        .list_recycle_bin(&session(), PageCursor::first(10))
+        .await
+        .unwrap();
+    assert!(page.items.is_empty());
 }
 
 #[tokio::test]

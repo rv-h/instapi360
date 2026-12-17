@@ -71,8 +71,8 @@
 
 <div class="ask"><b>What I need from you:</b> nothing for dry runs. Before the first real run, pick one: confirm the request shape by capturing one Studio delete of a throwaway clip, or let the first real run go on one proven duplicate (it only goes to the recycle bin and can be restored).</div>
 
-<h2>1. Every delete can be undone</h2>
-<p>It only moves items to the recycle bin and has no way to empty it. <code>instapi360 restore &lt;id&gt;</code> brings an item back.</p>
+<h2>1. A delete can be undone until Insta360 purges the bin</h2>
+<p>It only moves items to the recycle bin and has no way to empty it. <code>instapi360 restore &lt;id&gt;</code> brings an item back while it is still there.</p>
 <details><summary>Why it can't empty the bin</summary>
 <p>The server's edit endpoint takes an <code>action</code> of <code>to_recycle</code>, <code>recover</code> or <code>delete</code>. The code's <code>EditAction</code> type has only the first two, so no code path can send the permanent <code>delete</code>. Items stay in the bin for Insta360's retention period (<code>reserveDays</code>, value unknown) and are then purged by Insta360.</p>
 </details>
@@ -91,7 +91,7 @@
   <g class="bx" id="b5"><rect x="10" y="290" width="190" height="70" rx="8"/><text class="t" x="24" y="318">4 Re-check this id</text><text x="24" y="342">fresh data</text></g>
   <g class="bx" id="b6"><rect x="240" y="290" width="190" height="70" rx="8"/><text class="t" x="254" y="318">5 Audit "intent"</text><text x="254" y="342">written before call</text></g>
   <g class="bx" id="b7"><rect x="470" y="290" width="190" height="70" rx="8"/><text class="t" x="484" y="318">6 to_recycle</text><text x="484" y="342">POST media/edit/one</text></g>
-  <g class="bx" id="b8"><rect x="700" y="290" width="170" height="70" rx="8"/><text class="t" x="714" y="318">7 Verify</text><text x="714" y="342">in bin, copy intact</text></g>
+  <g class="bx" id="b8"><rect x="700" y="290" width="170" height="70" rx="8"/><text class="t" x="714" y="318">7 Verify</text><text x="714" y="342">else restore at once</text></g>
   <path class="ar" id="a0" d="M200,55 L238,55"/>
   <path class="ar" id="a1" d="M430,55 L468,55"/>
   <path class="ar" id="a2" d="M660,55 L698,55"/>
@@ -121,12 +121,12 @@
 <details><summary>Each step in detail</summary>
 <ol>
 <li><b>Check ids</b>, before any network call: refuses none, more than 5 (or <code>--max</code>), repeats, <code>all</code>/<code>any</code>/<code>every</code>/<code>*</code>, anything with <code>* ? %</code>, and anything not 1-128 letters, digits, <code>-</code>, <code>_</code>.</li>
-<li><b>Gather</b>: lists every cloud item, keeps the targets and any item sharing a target's name or a file name, resolves each one's files. Signed download URLs are dropped, never printed or logged.</li>
+<li><b>Gather</b>, under a one-run-per-machine lock: lists every cloud item and the recycle bin (bin items never count, even if a lagging listing shows them), keeps the targets and any item sharing a target's name or a file name, resolves each one's files and checks them against the listing's file names. URLs are dropped from names and redacted from every error and log line.</li>
 <li><b>Decide</b> (<code>delete_guard::plan</code>): every id needs evidence (section 3). One refusal refuses the run.</li>
 <li><b>Re-check</b> (<code>delete_guard::recheck</code>) with fresh data right before the call; ids of this run never count as the kept copy.</li>
 <li><b>Audit</b> <code>intent</code>, flushed. If the log can't be written, it stops before the call.</li>
-<li><b>Call</b> <code>POST /cloud/service/media/edit/one</code> with <code>{"mediaId": "&lt;id&gt;", "action": "to_recycle"}</code>. An error stops the run (<code>failed</code>).</li>
-<li><b>Verify</b>: the id is in the recycle bin and no longer listed, and the kept copy still resolves with the same files. Otherwise <code>verify_failed</code> and stop.</li>
+<li><b>Call</b> <code>POST /cloud/service/media/edit/one</code> with <code>{"mediaId": "&lt;id&gt;", "action": "to_recycle"}</code>. Success needs a 2xx status and an explicit <code>code: 0</code>; anything else stops the run (<code>failed</code>).</li>
+<li><b>Verify</b>: the id is in the recycle bin; the kept copy is live, outside the bin and has the same files, or else the id is restored at once and the run stops; the id is gone from a complete listing. Otherwise <code>verify_failed</code> and stop.</li>
 </ol>
 </details>
 
@@ -161,14 +161,14 @@
 </div>
 </div>
 <details><summary>The evidence rules in full</summary>
-<p><b>Cloud sibling:</b> another item, not in this run, has exactly the same set of files (names, sizes, MD5s), every MD5 present and valid on both sides, at least one file, none listed twice. Three copies, two deleted: the third stays and is named. Several could stay: the lexically smallest id is named.</p>
+<p><b>Cloud sibling:</b> another live item, not in this run and not in the bin, has exactly the same set of files (names, sizes, file MD5s; <code>coverMd5</code>, the thumbnail's hash, never counts), every MD5 present and valid and every size above 0 on both sides, at least one file, none listed twice, files agreeing with the listing. Three copies, two deleted: the third stays and is named. Several could stay: the lexically smallest id is named.</p>
 <p><b>NAS manifest</b> (<code>--manifest</code>, used only when no sibling qualifies): lists the id with every file's name, size, MD5 and NAS path, each <code>verified: true</code>, matching the cloud's files exactly. Written by the NAS import after it hashed the NAS files; this command does not read the NAS.</p>
 <pre>{"version": 1, "items": [{"media_id": "abc123", "files": [
   {"file_name": "VID_..._00_014.insv", "size": 123456,
    "md5": "0123456789abcdef0123456789abcdef",
    "nas_path": "/volume1/07_Camera_Imports/.../VID_..._00_014.insv",
    "verified": true}]}]}</pre>
-<p>Same name but a different size or MD5 is never a duplicate. The four same-name, different-size items in the inventory are refused for that reason.</p>
+<p>Same name but a different size or MD5 is never a duplicate, and neither is a smaller item whose files are a subset of a bigger one: those need a NAS manifest after the bigger copy is verified on the NAS.</p>
 </details>
 
 <h2>4. Where the endpoint comes from</h2>
@@ -187,12 +187,14 @@
 <ul>
 <li><b>Unofficial API:</b> there is no public Insta360 cloud API; paths and fields can change without notice.</li>
 <li><b>Body shape inferred</b> (medium confidence): JSON with <code>mediaId</code> and <code>action</code>. A wrong shape fails or does nothing; both stop the run (error envelope, or the "in the recycle bin" check).</li>
+<li><b>Subsets are not duplicates:</b> a smaller re-upload missing a file is refused on cloud evidence; it needs a NAS manifest.</li>
 <li><b>Recycle bin only:</b> purged by Insta360 after its retention period; restore before then. The bin may count against storage until purged.</li>
 <li><b>No bulk, no filters:</b> at most 5 explicit ids; finding duplicates is the inventory's job.</li>
 <li><b>Needs the cloud's MD5s:</b> items with a file lacking an MD5 can't be deleted on sibling evidence.</li>
 <li><b>NAS manifest trusted as written:</b> checked for completeness and a match with the cloud, not re-hashed.</li>
 <li><b>Not atomic across ids:</b> one at a time, stops at the first failure; output and log name what was done.</li>
-<li><b>Listings can lag:</b> a lagging listing stops the run (safe).</li>
+<li><b>Listings can lag:</b> bin items never count as live, and an incomplete listing stops the run.</li>
+<li><b>One run per machine:</b> the lock doesn't cover other machines or the app; verification restores the item if its kept copy went missing. A crashed run leaves <code>delete.lock</code> to remove by hand.</li>
 <li><b>Region and token:</b> <code>--region us</code> for <code>service-va</code>; uses the stored session token.</li>
 </ul>
 </details>
@@ -211,8 +213,8 @@ instapi360 --region us recycle-bin                          # look</pre>
 <tr><td><code>--max N</code></td><td>Cap, 1 to 5 (default 5).</td></tr>
 <tr><td><code>--audit-log PATH</code></td><td>JSON lines, appended. Default <code>delete-audit.jsonl</code> in the config directory.</td></tr>
 </table>
-<p>Audit fields: <code>time_utc</code>, <code>event</code> (<code>dry_run</code>, <code>planned</code>, <code>refused_on_recheck</code>, <code>intent</code>, <code>recycled</code>, <code>failed</code>, <code>verified</code>, <code>verify_failed</code>, <code>restore_intent</code>, <code>restored</code>), <code>media_id</code>, <code>name</code>, <code>files</code>, <code>evidence</code>, <code>detail</code>. No URLs or tokens.</p>
-<p>Tests: 25 rule tests (<code>delete_guard.rs</code>), 7 HTTP tests against a local fake server (<code>tests/recycle_http.rs</code>), 14 command-flow tests with an in-memory cloud (<code>delete_cmd.rs</code>).</p>
+<p>Audit fields: <code>time_utc</code>, <code>event</code> (<code>run_start</code> with ids, <code>yes_delete</code>, <code>max</code>, manifest path and SHA-256; <code>gather_failed</code>, <code>dry_run</code>, <code>planned</code>, <code>recheck_failed</code>, <code>refused_on_recheck</code>, <code>intent</code>, <code>recycled</code>, <code>failed</code>, <code>kept_copy_lost</code>, <code>verified</code>, <code>verify_failed</code>, <code>restore_intent</code>, <code>restored</code>, <code>restore_failed</code>), <code>media_id</code>, <code>name</code>, <code>files</code>, <code>evidence</code>, <code>detail</code>. URLs redacted, no tokens.</p>
+<p>Tests: 26 rule tests (<code>delete_guard.rs</code>), 3 parser tests and 10 HTTP tests against a local fake server (<code>client.rs</code>, <code>tests/recycle_http.rs</code>), 24 command-flow tests with an in-memory cloud (<code>delete_cmd.rs</code>).</p>
 </details>
 </main>
 <script>

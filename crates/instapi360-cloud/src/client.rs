@@ -134,7 +134,7 @@ impl Client {
         body: Option<Value>,
     ) -> Result<T> {
         let data: Option<T> = self
-            .request_envelope(method, url, session, query, body)
+            .request_envelope(method, url, session, query, body, false)
             .await?;
         data.ok_or_else(|| Error::Api {
             code: 0,
@@ -144,6 +144,10 @@ impl Client {
 
     /// Send a JSON API request; succeed on a success envelope, with or without
     /// a `data` payload (mutating endpoints may return none).
+    ///
+    /// `strict` (used by mutating calls) also requires a 2xx status and an
+    /// explicit `code: 0`, so an unrelated JSON error body (`{}`,
+    /// `{"status":500}`) is never read as success.
     async fn request_envelope<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -151,6 +155,7 @@ impl Client {
         session: Option<&Session>,
         query: &[(&str, String)],
         body: Option<Value>,
+        strict: bool,
     ) -> Result<Option<T>> {
         let headers = self.build_headers(session)?;
         let mut req = self.http.request(method, url).headers(headers);
@@ -172,9 +177,20 @@ impl Client {
             code: status.as_u16() as i64,
             message: format!(
                 "bad response from {url} (http {status}): {e}; body: {}",
-                text.chars().take(200).collect::<String>()
+                redact_urls(&text.chars().take(200).collect::<String>())
             ),
         })?;
+
+        if strict && (!status.is_success() || env.code != Some(0)) {
+            return Err(Error::Api {
+                code: env.code.unwrap_or(status.as_u16() as i64),
+                message: format!(
+                    "no explicit success from {url} (http {status}, code {:?}): {}",
+                    env.code,
+                    redact_urls(&env.message.unwrap_or_default())
+                ),
+            });
+        }
 
         if !env.is_ok() {
             let code = env.code.unwrap_or(-1);
@@ -316,7 +332,7 @@ impl Client {
         let url = format!("{}/cloud/service/media/edit/one", self.cloud_base);
         let body = serde_json::json!({ "mediaId": id.0, "action": action.wire() });
         let _: Option<Value> = self
-            .request_envelope(Method::POST, &url, Some(session), &[], Some(body))
+            .request_envelope(Method::POST, &url, Some(session), &[], Some(body), true)
             .await?;
         Ok(())
     }
@@ -359,6 +375,32 @@ impl EditAction {
             EditAction::ToRecycle => "to_recycle",
             EditAction::Recover => "recover",
         }
+    }
+}
+
+/// Replace every `http://` or `https://` URL in `s` with `<url>`, so signed
+/// query strings never reach logs or terminals.
+pub fn redact_urls(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    loop {
+        let at = [rest.find("https://"), rest.find("http://")]
+            .into_iter()
+            .flatten()
+            .min();
+        let Some(i) = at else {
+            out.push_str(rest);
+            return out;
+        };
+        out.push_str(&rest[..i]);
+        out.push_str("<url>");
+        let tail = &rest[i..];
+        let end = tail
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ',' | ')' | ']' | '}')
+            })
+            .unwrap_or(tail.len());
+        rest = &tail[end..];
     }
 }
 
@@ -470,7 +512,8 @@ fn parse_file_parts(v: &Value) -> Vec<FilePart> {
                         .to_string()
                 });
                 let size = as_u64(it, &["fileSize", "size", "mediaSize"]).unwrap_or(0);
-                let md5 = as_str(it, &["md5", "fileMd5", "coverMd5"]);
+                // File hashes only: `coverMd5` is the thumbnail's hash.
+                let md5 = as_str(it, &["md5", "fileMd5"]);
                 Some(FilePart {
                     file_name: name,
                     size,
@@ -483,10 +526,17 @@ fn parse_file_parts(v: &Value) -> Vec<FilePart> {
 
     // Single-file shape: a bare download_url on the object itself.
     if let Some(url) = as_str(v, &["download_url", "downloadUrl", "url", "downloadPath"]) {
-        let name = as_str(v, &["mediaName", "fileName", "name"])
-            .unwrap_or_else(|| url.rsplit('/').next().unwrap_or("media").to_string());
+        let name = as_str(v, &["mediaName", "fileName", "name"]).unwrap_or_else(|| {
+            // Never derive a name from the query string: it carries the signature.
+            let path = url.split(['?', '#']).next().unwrap_or("");
+            path.rsplit('/')
+                .next()
+                .filter(|n| !n.is_empty())
+                .unwrap_or("media")
+                .to_string()
+        });
         let size = as_u64(v, &["downOriginalSize", "fileSize", "mediaSize"]).unwrap_or(0);
-        let md5 = as_str(v, &["md5", "coverMd5"]);
+        let md5 = as_str(v, &["md5", "fileMd5"]);
         return vec![FilePart {
             file_name: name,
             size,
@@ -575,6 +625,33 @@ fn parse_media_page(v: &Value, cursor: &PageCursor) -> Result<MediaPage> {
 #[cfg(test)]
 mod part_tests {
     use super::*;
+
+    #[test]
+    fn cover_md5_is_not_a_file_md5() {
+        let v = serde_json::json!({"paths":[{"url":"https://x/a/VID_1.insv","name":"VID_1.insv","size":5,"coverMd5":"0123456789abcdef0123456789abcdef"}]});
+        assert_eq!(parse_file_parts(&v)[0].md5, None);
+        let v = serde_json::json!({"downloadUrl":"https://x/a/VID_1.insv","fileSize":5,"coverMd5":"0123456789abcdef0123456789abcdef"});
+        assert_eq!(parse_file_parts(&v)[0].md5, None);
+        let v = serde_json::json!({"paths":[{"url":"https://x/a/VID_1.insv","size":5,"fileMd5":"0123456789abcdef0123456789abcdef"}]});
+        assert!(parse_file_parts(&v)[0].md5.is_some());
+    }
+
+    #[test]
+    fn single_file_fallback_name_excludes_signed_query() {
+        let v = serde_json::json!({"downloadUrl":"https://x.example/a/VID_2.insv?Expires=1&Signature=SECRET","fileSize":5});
+        let parts = parse_file_parts(&v);
+        assert_eq!(parts[0].file_name, "VID_2.insv");
+        let v = serde_json::json!({"downloadUrl":"https://x.example/?Signature=SECRET"});
+        assert_eq!(parse_file_parts(&v)[0].file_name, "media");
+    }
+
+    #[test]
+    fn redact_urls_removes_every_url() {
+        let s = redact_urls("a https://x/y?Signature=S b \"http://z?k=v\" c");
+        assert_eq!(s, "a <url> b \"<url>\" c");
+        assert!(!s.contains("Signature"));
+        assert_eq!(redact_urls("no urls"), "no urls");
+    }
 
     #[test]
     fn fallback_name_excludes_signed_query() {

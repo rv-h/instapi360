@@ -8,12 +8,14 @@ duplicate is enough, since it only moves the item to the recycle bin.
 ## In one paragraph
 
 `instapi360 delete` moves cloud items that are proven duplicates to the
-Insta360 **recycle bin**. It never empties the bin, so every delete can be
-undone with `instapi360 restore`. It is a dry run unless `--yes-delete` is
+Insta360 **recycle bin**. It never empties the bin, so a delete can be undone
+with `instapi360 restore` until Insta360 purges the bin (retention period
+unknown). It is a dry run unless `--yes-delete` is
 given, takes 1 to 5 explicit media ids (never `all` or a pattern), refuses the
 whole run if any id lacks evidence that a copy survives, re-checks each id
-right before its call, checks the result right after, and writes every step to
-an append-only audit log.
+right before its call, checks the result right after (and restores the item at
+once if the kept copy is no longer intact), allows one run at a time per
+machine, and writes every step to an append-only audit log.
 
 ## Commands
 
@@ -48,10 +50,16 @@ output says which ids, if any, were already moved to the bin.
    more than the cap, repeats, `all`/`any`/`every`/`*`, anything containing
    `*`, `?` or `%`, and anything that is not 1 to 128 characters of letters,
    digits, `-` and `_`.
-2. **Gather fresh cloud data.** List every cloud item, pick the targets and
-   every item that shares a target's name or one of its file names, and
-   resolve the files of each (name, size, MD5; the signed download URLs are
-   dropped and never printed or logged).
+2. **Gather fresh cloud data.** Take the run lock (`delete.lock` in the
+   config directory; a second run on the same machine is refused). List every
+   cloud item and the recycle bin; anything in the bin is never live, even if
+   a lagging listing still shows it. Pick the targets and every item that
+   shares a target's name or one of its file names, and resolve the files of
+   each (name, size, file MD5). The resolved file names must equal the
+   listing's file names for that item, otherwise the item can neither be
+   deleted nor be the kept copy (a file dropped from one answer would
+   otherwise go unnoticed). Signed download URLs are dropped; URLs are also
+   redacted from every error message and audit line.
 3. **Decide every id** (`delete_guard::plan`). An id is approved only with
    evidence (next section). One refusal refuses the whole run, so nothing is
    deleted.
@@ -64,10 +72,14 @@ output says which ids, if any, were already moved to the bin.
    2. write an `intent` line to the audit log (if the log cannot be written,
       stop before the call);
    3. call `POST /cloud/service/media/edit/one` with
-      `{"mediaId": "<id>", "action": "to_recycle"}`;
+      `{"mediaId": "<id>", "action": "to_recycle"}`; success needs a 2xx
+      status and an explicit `code: 0` (a body like `{}` is a failure);
    4. write `recycled` (or `failed` and stop);
-   5. verify: the id is in the recycle bin, is no longer listed, and the kept
-      copy still resolves with the same files; write `verified` (or
+   5. verify: the id is in the recycle bin; the kept copy is live, not in the
+      bin, and resolves with the same files, otherwise the id is restored at
+      once (`kept_copy_lost`, then `restored` or `restore_failed`) and the run
+      stops; and the id is gone from a listing whose reported total was
+      reached (an incomplete listing stops the run). Write `verified` (or
       `verify_failed` and stop).
 
 ## Evidence rules
@@ -76,8 +88,10 @@ An id may be moved to the bin only if one of these holds.
 
 **Cloud sibling (duplicates).** Another cloud item, not in this run, has
 exactly the same set of files: the same file names, sizes and MD5s, with every
-MD5 present and valid (32 hex digits) on both sides, at least one file, and no
-file listed twice. That item is the copy that stays. Because every id in the
+MD5 present and valid (32 hex digits) on both sides, every size above 0, at
+least one file, no file listed twice, and the files agreeing with the listing.
+Only the file hash fields (`md5`, `fileMd5`) count; `coverMd5` is the
+thumbnail's hash and is ignored. Items in the recycle bin never count. That item is the copy that stays. Because every id in the
 run is excluded from being the kept copy, a run can never remove the last copy
 of a set of files: with two identical items, deleting both in one run is
 refused (`LastCopy`); with three, deleting two keeps the third. When several
@@ -101,7 +115,8 @@ A cloud sibling is checked first; the manifest is used only when no sibling
 qualifies.
 
 Refusal reasons printed per id: `not found in the cloud listing`; `the cloud
-gave no files or a file without an MD5`; `same-name item(s) … differ in size or
+gave no files, a file without an MD5 or size, or files that disagree with its
+listing`; `same-name item(s) … differ in size or
 MD5, so they are not duplicates`; `every identical copy (…) is also in this
 run; one must stay`; `NAS manifest does not prove a copy: …`; `no identical
 copy stays in the cloud and no NAS manifest entry`.
@@ -137,6 +152,10 @@ no such variant), so nothing here can empty the bin.
   envelope stops the run; a silent no-op fails the "in the recycle bin"
   check). Confirm it by capturing one Studio "delete" of a throwaway item and
   restoring it, or accept a first real run on one proven duplicate.
+- **Subsets are not duplicates.** An item whose files are a subset of a
+  bigger item (e.g. a re-upload missing one file) has no identical sibling, so
+  it is refused on cloud evidence; it can only go with a NAS manifest after
+  the bigger copy is verified on the NAS.
 - **Recycle bin only.** Items stay in the bin for the server's retention
   period (`reserveDays`, value not known here) and are then purged by
   Insta360. Restore before that. The bin may still count against storage
@@ -150,26 +169,37 @@ no such variant), so nothing here can empty the bin.
   complete and matches the cloud; it does not re-hash NAS files.
 - **Not atomic across ids.** Ids are done one at a time and the run stops at
   the first failure; the output and the audit log say which were done.
-- **Verification relies on listings** that can lag; a lagging listing makes
-  the run stop (safe), not continue.
+- **Verification relies on listings.** Items in the bin are excluded even when
+  a lagging listing shows them, and an incomplete listing stops the run. A
+  listing that lags the other way (still showing a just-recycled item) also
+  stops the run, after the item is in the bin.
+- **One run per machine.** The lock does not stop runs on two machines at
+  once, or a delete made in the app at the same moment; verification then
+  restores the item if its kept copy went missing.
+- **A crashed run leaves its lock.** Remove `delete.lock` by hand after
+  checking no run is active.
 - **Region and token.** Use the account's region (`--region us` for
   `service-va`). The session token is the one `import-token`/`login` stored.
 
 ## Audit log
 
 One JSON object per line, appended and flushed before each next step:
-`time_utc`, `event` (`dry_run`, `planned`, `refused_on_recheck`, `intent`,
-`recycled`, `failed`, `verified`, `verify_failed`, `restore_intent`,
-`restored`), `media_id`, `name`, `files` (name, size, MD5), `evidence`,
-`detail`. No URLs or tokens are written.
+`time_utc`, `event` (`run_start` with the ids, `yes_delete`, `max` and the
+manifest's path and SHA-256; `gather_failed`, `dry_run`, `planned`,
+`recheck_failed`, `refused_on_recheck`, `intent`, `recycled`, `failed`,
+`kept_copy_lost`, `verified`, `verify_failed`, `restore_intent`, `restored`,
+`restore_failed`), `media_id`, `name`, `files` (name, size, MD5), `evidence`,
+`detail`. URLs are redacted and tokens are never written. If a log write
+fails before a call, the call is not made; if it fails on an error path, a
+warning goes to stderr.
 
 ## Code and tests
 
 | Piece | File | Tests |
 |---|---|---|
-| Rules (pure, no I/O) | `crates/instapi360-cloud/src/delete_guard.rs` | 25 unit tests: ids, sibling and last-copy rules, manifest rules, re-check |
-| Endpoints | `crates/instapi360-cloud/src/client.rs` (`recycle_media`, `recover_media`, `list_recycle_bin`, `EditAction`) | `tests/recycle_http.rs`: exact method, path, body and headers against a local fake server; error envelope, 401, non-JSON |
-| Command flow | `crates/instapi360-cli/src/delete_cmd.rs` | 14 tests with an in-memory cloud: dry run calls nothing, real run audits and verifies, refusals call nothing, API failure, silent no-op, kept copy changing mid-run, manifest evidence, audit write failure, restore |
+| Rules (pure, no I/O) | `crates/instapi360-cloud/src/delete_guard.rs` | 26 unit tests: ids, sibling and last-copy rules, size 0 and listing mismatch, manifest rules, re-check |
+| Endpoints | `crates/instapi360-cloud/src/client.rs` (`recycle_media`, `recover_media`, `list_recycle_bin`, `EditAction`, `redact_urls`) | 3 unit tests (`coverMd5` ignored, no signed query in a file name, URL redaction); 10 tests in `tests/recycle_http.rs`: exact method, path, body and headers against a local fake server; error envelope, 401, non-JSON, explicit success needed, URLs redacted |
+| Command flow | `crates/instapi360-cli/src/delete_cmd.rs` | 24 tests with an in-memory cloud: dry run calls nothing, real run audits and verifies, refusals call nothing, API failure, silent no-op, kept copy changing mid-run, kept copy in the bin behind a lagging listing, kept copy recycled concurrently (restored at once), incomplete listing, dropped file, manifest evidence, audit write failures, restore checked, run lock |
 
 ## Using it from the ingest drain
 

@@ -207,8 +207,9 @@ fn now_unix() -> i64 {
 
 /// A human note like " (expires in 29 days)" from a unix-seconds expiry.
 fn expiry_note(exp: i64) -> String {
-    let days = (exp - now_unix()) / 86_400;
-    if days < 0 {
+    let left = exp - now_unix();
+    let days = left / 86_400;
+    if left <= 0 {
         " (expired)".to_string()
     } else {
         format!(" (expires in {days} days)")
@@ -367,26 +368,29 @@ async fn main() -> Result<()> {
             max,
             audit_log,
         } => {
-            let manifest = match manifest {
+            let (manifest, manifest_source) = match manifest {
                 Some(p) => {
                     let text = std::fs::read_to_string(p)
                         .with_context(|| format!("reading manifest {}", p.display()))?;
-                    Some(
-                        instapi360_cloud::delete_guard::Manifest::parse(&text)
-                            .map_err(|e| anyhow!(e))?,
-                    )
+                    use sha2::Digest;
+                    let sha = hex::encode(sha2::Sha256::digest(text.as_bytes()));
+                    let m = instapi360_cloud::delete_guard::Manifest::parse(&text)
+                        .map_err(|e| anyhow!(e))?;
+                    (Some(m), Some(format!("{} sha256 {sha}", p.display())))
                 }
-                None => None,
+                None => (None, None),
             };
             let args = delete_cmd::DeleteArgs {
                 ids: media_ids.clone(),
                 max: *max,
                 manifest,
+                manifest_source,
                 yes_delete: *yes_delete,
             };
             // Check the ids before touching the network or the token.
             instapi360_cloud::delete_guard::validate_ids(&args.ids, args.max)
                 .map_err(|e| anyhow!("{e}"))?;
+            let _lock = delete_cmd::RunLock::acquire(&dir.join("delete.lock"))?;
             let session = ensure_fresh(&client, &store).await?;
             let mut log = open_audit(audit_log.as_deref(), &dir)?;
             let mut out = std::io::stdout();
@@ -411,6 +415,7 @@ async fn main() -> Result<()> {
                 instapi360_cloud::delete_guard::MAX_PER_RUN,
             )
             .map_err(|e| anyhow!("{e}"))?;
+            let _lock = delete_cmd::RunLock::acquire(&dir.join("delete.lock"))?;
             let session = ensure_fresh(&client, &store).await?;
             let mut log = open_audit(audit_log.as_deref(), &dir)?;
             let mut out = std::io::stdout();
@@ -631,4 +636,94 @@ fn sanitize(name: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn human_sizes() {
+        assert_eq!(human_size(0), "0 B");
+        assert_eq!(human_size(1023), "1023 B");
+        assert_eq!(human_size(1024), "1.0 KB");
+        assert_eq!(human_size(1536 * 1024), "1.5 MB");
+        assert_eq!(human_size(u64::MAX), "16777216.0 TB");
+    }
+
+    #[test]
+    fn sanitize_blocks_paths_and_controls() {
+        assert_eq!(sanitize("VID_1_00-2.insv"), "VID_1_00-2.insv");
+        assert_eq!(sanitize("../../etc/passwd"), ".._.._etc_passwd");
+        assert_eq!(sanitize("a\\b c\nd"), "a_b_c_d");
+        assert!(!sanitize("x/y").contains('/'));
+    }
+
+    #[test]
+    fn expiry_notes() {
+        let now = now_unix();
+        // Expired minutes ago used to read "expires in 0 days".
+        assert_eq!(expiry_note(now - 10), " (expired)");
+        assert_eq!(expiry_note(now + 3600), " (expires in 0 days)");
+        assert_eq!(expiry_note(now - 86_400 * 2), " (expired)");
+        assert_eq!(expiry_note(now + 86_400 * 3 + 60), " (expires in 3 days)");
+    }
+
+    #[test]
+    fn region_args_map() {
+        assert_eq!(Region::from(RegionArg::Us), Region::Us);
+        assert_eq!(Region::from(RegionArg::Global), Region::Global);
+        assert_eq!(Region::from(RegionArg::Cn), Region::Cn);
+        assert_eq!(Region::from(RegionArg::Test), Region::Test);
+    }
+
+    #[test]
+    fn cli_parses_delete_and_refuses_bad_input_early() {
+        let cli =
+            Cli::try_parse_from(["instapi360", "--region", "us", "delete", "a", "b"]).unwrap();
+        match cli.cmd {
+            Command::Delete {
+                media_ids,
+                yes_delete,
+                max,
+                manifest,
+                ..
+            } => {
+                assert_eq!(media_ids, vec!["a", "b"]);
+                assert!(!yes_delete, "dry run is the default");
+                assert_eq!(max, 5);
+                assert!(manifest.is_none());
+            }
+            _ => panic!("not delete"),
+        }
+        assert!(
+            Cli::try_parse_from(["instapi360", "delete"]).is_err(),
+            "ids are required"
+        );
+        assert!(Cli::try_parse_from(["instapi360", "restore"]).is_err());
+        assert!(Cli::try_parse_from(["instapi360", "recycle-bin"]).is_ok());
+    }
+
+    #[test]
+    fn audit_log_opens_for_append() {
+        let dir = std::env::temp_dir().join(format!("instapi360-audit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        use std::io::Write;
+        writeln!(open_audit(None, &dir).unwrap(), "one").unwrap();
+        writeln!(open_audit(None, &dir).unwrap(), "two").unwrap();
+        let text = std::fs::read_to_string(dir.join("delete-audit.jsonl")).unwrap();
+        assert_eq!(text, "one\ntwo\n");
+        let custom = dir.join("x").join("log.jsonl");
+        open_audit(Some(&custom), &dir).unwrap();
+        assert!(custom.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_config_uses_region_and_code() {
+        let cli = Cli::try_parse_from(["instapi360", "--region", "us", "recycle-bin"]).unwrap();
+        let cfg = build_config(&cli, "EC".into());
+        assert_eq!(cfg.region, Region::Us);
+        assert_eq!(cfg.equipment_code, "EC");
+    }
 }
