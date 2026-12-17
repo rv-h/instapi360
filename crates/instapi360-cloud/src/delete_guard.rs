@@ -1371,6 +1371,9 @@ mod tests {
             "",
             "x1A9MwvA8WiWA3wxqybLgQ",
             "x1A9MwvA8WiWA3wxqybLg!==",
+            "x1A9MwvA8WiWA3wxqybLgR==",
+            "x1A9MwvA8WiWA3wxqybLg-==",
+            "x1A9MwvA8WiWA3wxqyb_gQ==",
             "AAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             "zz",
         ] {
