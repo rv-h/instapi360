@@ -125,8 +125,9 @@ that cloud item: each file gives `sha256_downloaded` (the bytes the cloud
 served) and `sha256_nas` (the NAS copy), which must be valid and equal; the
 item says `"source": "cloud_download"`. Every cloud file must be listed once,
 with the cloud's exact name and size, and nothing extra; every file the
-cloud gives an MD5 for must carry that same MD5 in the manifest. The cloud listing itself must still be sound (files agree
-with the listing, every size above 0, no repeated names). Weaker than version
+cloud gives an MD5 for must carry that same MD5 in the manifest. The cloud
+listing itself must still be sound (files agree with the listing, every
+size above 0, no repeated names). Weaker than version
 1: the cloud never confirms the hash, so the link to the cloud item is the
 name and exact size of each file. A cloud sibling without MD5s still never
 counts.

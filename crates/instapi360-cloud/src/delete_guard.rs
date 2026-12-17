@@ -1183,9 +1183,10 @@ mod tests {
             "t",
             vec![fp("a.insv", 10, Some(A)), fp("b.insv", 20, Some(B))],
         )];
-        assert!(plan(&[id("t")], &cloud, Some(&good_v2())).decisions[0]
-            .verdict
-            .is_err());
+        assert!(matches!(
+            &plan(&[id("t")], &cloud, Some(&good_v2())).decisions[0].verdict,
+            Err(Refusal::ManifestMismatch(w)) if w.contains("must give it too")
+        ));
         // v1 still refuses an item without cloud MD5s.
         let m1 = manifest_for("t", &[("a.insv", 10, A, true), ("b.insv", 20, B, true)]);
         let cloud = vec![item("t", no_md5())];
