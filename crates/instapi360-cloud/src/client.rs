@@ -338,7 +338,7 @@ impl Client {
     }
 
     /// List the recycle bin, one page
-    /// (`GET service-*/cloud/service/media/view/deleteList?pageNumber&pageSize&tag=recycle`).
+    /// (`GET service-*/cloud/service/media/view/deleteList?pageNumber&pageSize&tag=recycle&lastUpdatePosition=0`).
     pub async fn list_recycle_bin(
         &self,
         session: &Session,
@@ -349,6 +349,10 @@ impl Client {
             ("pageNumber", cursor.page.to_string()),
             ("pageSize", cursor.count.to_string()),
             ("tag", "recycle".to_string()),
+            // Required by the server ("Required Long parameter
+            // 'lastUpdatePosition' is not present"); 0 = from the start, as
+            // in `media/view/searchList?lastUpdatePosition=0`.
+            ("lastUpdatePosition", "0".to_string()),
         ];
         let raw: Value = self
             .request(Method::GET, &url, Some(session), &q, None)

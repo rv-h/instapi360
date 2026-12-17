@@ -144,6 +144,7 @@ async fn recycle_bin_listing_uses_recycle_tag() {
         .request_line
         .starts_with("GET /cloud/service/media/view/deleteList?"));
     assert!(seen.request_line.contains("tag=recycle"));
+    assert!(seen.request_line.contains("lastUpdatePosition=0"));
     assert!(seen.request_line.contains("pageNumber=1"));
     assert!(seen.request_line.contains("pageSize=50"));
 }
