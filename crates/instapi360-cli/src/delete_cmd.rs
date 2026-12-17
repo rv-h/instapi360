@@ -1170,6 +1170,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v2_manifest_recycles_an_item_without_cloud_md5() {
+        let f = Fake::default();
+        f.add(
+            "old",
+            "VID_3_00_001.insv",
+            vec![
+                part("VID_3_00_001.insv", 7, None),
+                part("LRV_3_01_001.lrv", 3, None),
+            ],
+        );
+        let sha = "ab".repeat(32);
+        let file = |n: &str, sz: u64| {
+            format!(
+                r#"{{"file_name":"{n}","size":{sz},"sha256_downloaded":"{sha}","sha256_nas":"{sha}","nas_path":"/nas/{n}","verified":true}}"#
+            )
+        };
+        let text = format!(
+            r#"{{"version":2,"items":[{{"media_id":"old","source":"cloud_download","files":[{},{}]}}]}}"#,
+            file("VID_3_00_001.insv", 7),
+            file("LRV_3_01_001.lrv", 3)
+        );
+        // Without the manifest: refused, nothing called.
+        let r = run(&f, args(&["old"], true)).await;
+        assert!(r.res.is_err() && f.recycles().is_empty());
+        let mut a = args(&["old"], true);
+        a.manifest = Some(Manifest::parse(&text).unwrap());
+        let r = run(&f, a).await;
+        assert_eq!(
+            *r.res.as_ref().unwrap(),
+            vec![MediaId("old".into())],
+            "{}",
+            r.out
+        );
+        assert!(r.out.contains("SHA-256 + size"), "{}", r.out);
+        assert!(events(&r).contains(&"verified".to_string()));
+    }
+
+    #[tokio::test]
     async fn automatic_restore_that_does_nothing_is_reported() {
         let f = Fake {
             concurrent_recycle: Some("keep".into()),

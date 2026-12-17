@@ -131,8 +131,17 @@ impl Fingerprint {
 
 /// A valid MD5 is 32 hex digits; anything else counts as missing.
 fn normalise_md5(s: Option<&str>) -> Option<String> {
+    normalise_hex(s, 32)
+}
+
+/// A valid SHA-256 is 64 hex digits; anything else counts as missing.
+fn normalise_sha256(s: Option<&str>) -> Option<String> {
+    normalise_hex(s, 64)
+}
+
+fn normalise_hex(s: Option<&str>, len: usize) -> Option<String> {
     let s = s?.trim().to_ascii_lowercase();
-    (s.len() == 32 && s.chars().all(|c| c.is_ascii_hexdigit())).then_some(s)
+    (s.len() == len && s.chars().all(|c| c.is_ascii_hexdigit())).then_some(s)
 }
 
 /// What the cloud says about one item: its id, display name and files.
@@ -172,26 +181,51 @@ impl CloudItem {
     /// in which case the item can be neither deleted on sibling evidence nor
     /// serve as the kept copy.
     fn full_set(&self) -> Option<BTreeSet<Fingerprint>> {
-        if !self.consistent
-            || self.files.is_empty()
-            || self.files.iter().any(|f| f.md5.is_none() || f.size == 0)
-        {
+        if self.files.iter().any(|f| f.md5.is_none()) {
             return None;
         }
-        let set: BTreeSet<_> = self.files.iter().cloned().collect();
-        // Two identical entries would make a set smaller than the list; such a
-        // listing is not trustworthy enough to delete on.
-        (set.len() == self.files.len()).then_some(set)
+        self.sized_set()
+    }
+
+    /// The set of files when the item is consistent, non-empty, every file has
+    /// a size above 0 and no file name repeats; MD5s may be missing. Only a
+    /// version 2 manifest (SHA-256 of the downloaded bytes) may rely on this.
+    fn sized_set(&self) -> Option<BTreeSet<Fingerprint>> {
+        if !self.consistent || self.files.is_empty() || self.files.iter().any(|f| f.size == 0) {
+            return None;
+        }
+        let names: BTreeSet<&str> = self.files.iter().map(|f| f.file_name.as_str()).collect();
+        // Two entries with one name would make a set smaller than the list;
+        // such a listing is not trustworthy enough to delete on.
+        (names.len() == self.files.len()).then(|| self.files.iter().cloned().collect())
     }
 }
 
 /// A NAS import manifest: what the NAS holds for each cloud item, checked by
 /// the import against its own hashes. Written by the drain/import, read here.
 ///
+/// Version 1 proves each file by the cloud's own MD5:
+///
 /// ```json
 /// {"version": 1, "items": [
 ///   {"media_id": "abc123", "files": [
 ///     {"file_name": "VID_..._00_014.insv", "size": 123, "md5": "…32 hex…",
+///      "nas_path": "/volume1/…/VID_..._00_014.insv", "verified": true}]}]}
+/// ```
+///
+/// Version 2 (owner-approved 2026-12-17) is for items the cloud reports no
+/// MD5 for. It is only for files that were downloaded from this cloud item:
+/// `sha256_downloaded` is the hash of the bytes the cloud served,
+/// `sha256_nas` the hash of the NAS copy; both must be given and equal, every
+/// file's name and exact size must match the cloud's, and where the cloud and
+/// the manifest both give an MD5 they must agree. The cloud never confirms
+/// the SHA-256 itself, so the link to the cloud is the name and exact size.
+///
+/// ```json
+/// {"version": 2, "items": [
+///   {"media_id": "abc123", "source": "cloud_download", "files": [
+///     {"file_name": "VID_..._00_014.insv", "size": 123,
+///      "sha256_downloaded": "…64 hex…", "sha256_nas": "…64 hex…",
 ///      "nas_path": "/volume1/…/VID_..._00_014.insv", "verified": true}]}]}
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,6 +238,9 @@ pub struct Manifest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestItem {
     pub media_id: String,
+    /// Version 2 only: must be `cloud_download`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     pub files: Vec<ManifestFile>,
 }
 
@@ -212,22 +249,33 @@ pub struct ManifestItem {
 pub struct ManifestFile {
     pub file_name: String,
     pub size: u64,
-    pub md5: String,
+    /// Required in version 1; optional in version 2 (checked when given).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md5: Option<String>,
+    /// Version 2: SHA-256 of the bytes downloaded from the cloud.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256_downloaded: Option<String>,
+    /// Version 2: SHA-256 of the NAS copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256_nas: Option<String>,
     pub nas_path: String,
     /// `true` only when the import hashed the NAS file and it matched.
     pub verified: bool,
 }
 
-/// The only manifest format version this code understands.
-pub const MANIFEST_VERSION: u32 = 1;
+/// The manifest format versions this code understands.
+pub const MANIFEST_VERSIONS: [u32; 2] = [1, 2];
+
+/// The only `source` a version 2 manifest item may give.
+pub const V2_SOURCE: &str = "cloud_download";
 
 impl Manifest {
     /// Parse a manifest from JSON text, refusing unknown versions.
     pub fn parse(text: &str) -> Result<Self, String> {
         let m: Manifest = serde_json::from_str(text).map_err(|e| format!("bad manifest: {e}"))?;
-        if m.version != MANIFEST_VERSION {
+        if !MANIFEST_VERSIONS.contains(&m.version) {
             return Err(format!(
-                "manifest version {} is not supported (expected {MANIFEST_VERSION})",
+                "manifest version {} is not supported (expected 1 or 2)",
                 m.version
             ));
         }
@@ -245,7 +293,12 @@ pub enum Evidence {
     /// An identical item stays in the cloud.
     CloudSibling { kept: MediaId },
     /// The NAS holds verified copies of every file.
-    NasManifest { nas_paths: Vec<String> },
+    NasManifest {
+        nas_paths: Vec<String>,
+        /// How each file was proven: `"MD5"` (version 1) or
+        /// `"SHA-256 + size"` (version 2).
+        proof: &'static str,
+    },
 }
 
 impl fmt::Display for Evidence {
@@ -254,8 +307,12 @@ impl fmt::Display for Evidence {
             Evidence::CloudSibling { kept } => {
                 write!(f, "identical copy {kept} stays in the cloud")
             }
-            Evidence::NasManifest { nas_paths } => {
-                write!(f, "verified on the NAS ({} file(s))", nas_paths.len())
+            Evidence::NasManifest { nas_paths, proof } => {
+                write!(
+                    f,
+                    "verified on the NAS ({} file(s), {proof})",
+                    nas_paths.len()
+                )
             }
         }
     }
@@ -399,6 +456,12 @@ fn verdict_for(
     manifest: Option<&Manifest>,
 ) -> Result<Evidence, Refusal> {
     let Some(set) = target.full_set() else {
+        // Without cloud MD5s only a version 2 manifest can prove the item.
+        if let Some(m) = manifest.filter(|m| m.version == 2) {
+            if let (Some(entry), Some(sized)) = (m.get(&target.id), target.sized_set()) {
+                return manifest_v2_verdict(entry, &sized);
+            }
+        }
         return Err(Refusal::IncompleteChecksums);
     };
 
@@ -419,8 +482,14 @@ fn verdict_for(
     }
 
     // 2. NAS manifest.
-    if let Some(entry) = manifest.and_then(|m| m.get(&target.id)) {
-        return manifest_verdict(entry, &set);
+    if let Some(m) = manifest {
+        if let Some(entry) = m.get(&target.id) {
+            return if m.version == 2 {
+                manifest_v2_verdict(entry, &set)
+            } else {
+                manifest_verdict(entry, &set)
+            };
+        }
     }
 
     // 3. Explain the refusal as precisely as possible.
@@ -445,10 +514,9 @@ fn verdict_for(
     Err(Refusal::NoEvidence)
 }
 
-fn manifest_verdict(
-    entry: &ManifestItem,
-    cloud_set: &BTreeSet<Fingerprint>,
-) -> Result<Evidence, Refusal> {
+/// Checks shared by both manifest versions: every file verified, with a NAS
+/// path.
+fn manifest_common(entry: &ManifestItem) -> Result<(), Refusal> {
     let mismatch = |s: String| Err(Refusal::ManifestMismatch(s));
     if let Some(f) = entry.files.iter().find(|f| !f.verified) {
         return mismatch(format!("{} is not marked verified", f.file_name));
@@ -456,9 +524,18 @@ fn manifest_verdict(
     if let Some(f) = entry.files.iter().find(|f| f.nas_path.trim().is_empty()) {
         return mismatch(format!("{} has no NAS path", f.file_name));
     }
+    Ok(())
+}
+
+fn manifest_verdict(
+    entry: &ManifestItem,
+    cloud_set: &BTreeSet<Fingerprint>,
+) -> Result<Evidence, Refusal> {
+    let mismatch = |s: String| Err(Refusal::ManifestMismatch(s));
+    manifest_common(entry)?;
     let mut nas = BTreeSet::new();
     for f in &entry.files {
-        let Some(md5) = normalise_md5(Some(&f.md5)) else {
+        let Some(md5) = normalise_md5(f.md5.as_deref()) else {
             return mismatch(format!("{} has no valid MD5", f.file_name));
         };
         nas.insert(Fingerprint {
@@ -486,6 +563,75 @@ fn manifest_verdict(
     }
     Ok(Evidence::NasManifest {
         nas_paths: entry.files.iter().map(|f| f.nas_path.clone()).collect(),
+        proof: "MD5",
+    })
+}
+
+/// Version 2: files downloaded from this cloud item and hashed (SHA-256) both
+/// as downloaded and on the NAS. Matched to the cloud one-to-one by name and
+/// exact size; an MD5 given on both sides must agree.
+fn manifest_v2_verdict(
+    entry: &ManifestItem,
+    cloud_set: &BTreeSet<Fingerprint>,
+) -> Result<Evidence, Refusal> {
+    let mismatch = |s: String| Err(Refusal::ManifestMismatch(s));
+    if entry.source.as_deref() != Some(V2_SOURCE) {
+        return mismatch(format!("version 2 needs \"source\": \"{V2_SOURCE}\""));
+    }
+    manifest_common(entry)?;
+    let cloud: HashMap<&str, &Fingerprint> = cloud_set
+        .iter()
+        .map(|f| (f.file_name.as_str(), f))
+        .collect();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for f in &entry.files {
+        let name = f.file_name.as_str();
+        if !seen.insert(name) {
+            return mismatch("a file is listed twice".into());
+        }
+        let down = normalise_sha256(f.sha256_downloaded.as_deref());
+        let nas = normalise_sha256(f.sha256_nas.as_deref());
+        match (down, nas) {
+            (Some(d), Some(n)) if d == n => {}
+            (Some(_), Some(_)) => {
+                return mismatch(format!("{name}: NAS SHA-256 differs from the download"))
+            }
+            _ => return mismatch(format!("{name} has no valid SHA-256 pair")),
+        }
+        let Some(c) = cloud.get(name) else {
+            return mismatch(format!("{name} is not a file of the cloud item"));
+        };
+        if c.size != f.size {
+            return mismatch(format!(
+                "{name}: size {} differs from the cloud's {}",
+                f.size, c.size
+            ));
+        }
+        if f.md5.is_some() && normalise_md5(f.md5.as_deref()).is_none() {
+            return mismatch(format!("{name} has an invalid MD5"));
+        }
+        if let (Some(cm), Some(nm)) = (&c.md5, normalise_md5(f.md5.as_deref())) {
+            if cm != &nm {
+                return mismatch(format!("{name}: MD5 differs from the cloud's"));
+            }
+        }
+    }
+    let missing: Vec<&str> = cloud
+        .keys()
+        .filter(|n| !seen.contains(*n))
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if !missing.is_empty() {
+        return mismatch(format!(
+            "files differ from the cloud (cloud files without a matching NAS copy: {})",
+            missing.join(", ")
+        ));
+    }
+    Ok(Evidence::NasManifest {
+        nas_paths: entry.files.iter().map(|f| f.nas_path.clone()).collect(),
+        proof: "SHA-256 + size",
     })
 }
 
@@ -802,12 +948,15 @@ mod tests {
             version: 1,
             items: vec![ManifestItem {
                 media_id: i.into(),
+                source: None,
                 files: files
                     .iter()
                     .map(|(n, sz, m, v)| ManifestFile {
                         file_name: n.to_string(),
                         size: *sz,
-                        md5: m.to_string(),
+                        md5: Some(m.to_string()),
+                        sha256_downloaded: None,
+                        sha256_nas: None,
                         nas_path: format!("/nas/{n}"),
                         verified: *v,
                     })
@@ -834,7 +983,7 @@ mod tests {
         let p = plan(&[id("t")], &cloud, Some(&m));
         assert!(p.approved());
         assert!(
-            matches!(&p.decisions[0].verdict, Ok(Evidence::NasManifest { nas_paths }) if nas_paths.len() == 2)
+            matches!(&p.decisions[0].verdict, Ok(Evidence::NasManifest { nas_paths, proof: "MD5" }) if nas_paths.len() == 2)
         );
     }
 
@@ -951,12 +1100,239 @@ mod tests {
         );
     }
 
+    // ----- manifest version 2 (SHA-256 of downloaded bytes) -----
+
+    const S1: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const S2: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+    /// (name, size, sha256_downloaded, sha256_nas, md5)
+    type V2File<'a> = (
+        &'a str,
+        u64,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+    );
+
+    fn v2(i: &str, source: Option<&str>, files: &[V2File]) -> Manifest {
+        Manifest {
+            version: 2,
+            items: vec![ManifestItem {
+                media_id: i.into(),
+                source: source.map(str::to_string),
+                files: files
+                    .iter()
+                    .map(|(n, sz, d, h, m)| ManifestFile {
+                        file_name: n.to_string(),
+                        size: *sz,
+                        md5: m.map(str::to_string),
+                        sha256_downloaded: d.map(str::to_string),
+                        sha256_nas: h.map(str::to_string),
+                        nas_path: format!("/nas/{n}"),
+                        verified: true,
+                    })
+                    .collect(),
+            }],
+        }
+    }
+
+    /// A cloud item with no MD5s (the case version 2 exists for).
+    fn no_md5() -> Vec<Fingerprint> {
+        vec![fp("a.insv", 10, None), fp("b.insv", 20, None)]
+    }
+
+    fn good_v2() -> Manifest {
+        v2(
+            "t",
+            Some(V2_SOURCE),
+            &[
+                ("a.insv", 10, Some(S1), Some(S1), None),
+                ("b.insv", 20, Some(S2), Some(&S2.to_uppercase()), None),
+            ],
+        )
+    }
+
+    #[test]
+    fn v2_proves_items_without_cloud_md5() {
+        let cloud = vec![item("t", no_md5())];
+        let d = &plan(&[id("t")], &cloud, Some(&good_v2())).decisions[0];
+        assert!(
+            matches!(&d.verdict, Ok(Evidence::NasManifest { nas_paths, proof: "SHA-256 + size" }) if nas_paths.len() == 2),
+            "{:?}",
+            d.verdict
+        );
+        // Same item with MD5s on the cloud side: still provable (MD5 not given).
+        let cloud = vec![item(
+            "t",
+            vec![fp("a.insv", 10, Some(A)), fp("b.insv", 20, None)],
+        )];
+        assert!(plan(&[id("t")], &cloud, Some(&good_v2())).decisions[0]
+            .verdict
+            .is_ok());
+        // v1 still refuses an item without cloud MD5s.
+        let m1 = manifest_for("t", &[("a.insv", 10, A, true), ("b.insv", 20, B, true)]);
+        let cloud = vec![item("t", no_md5())];
+        assert_eq!(
+            plan(&[id("t")], &cloud, Some(&m1)).decisions[0].verdict,
+            Err(Refusal::IncompleteChecksums)
+        );
+        // No v2 entry for the id: refused as before.
+        assert_eq!(
+            plan(&[id("t")], &cloud, Some(&v2("other", Some(V2_SOURCE), &[]))).decisions[0].verdict,
+            Err(Refusal::IncompleteChecksums)
+        );
+    }
+
+    #[test]
+    fn v2_refusals() {
+        let a = |d, h, m| ("a.insv", 10u64, d, h, m);
+        let b = ("b.insv", 20u64, Some(S2), Some(S2), None);
+        let cases: Vec<(Manifest, &str)> = vec![
+            (v2("t", None, &[a(Some(S1), Some(S1), None), b]), "source"),
+            (
+                v2("t", Some("card"), &[a(Some(S1), Some(S1), None), b]),
+                "source",
+            ),
+            (
+                v2("t", Some(V2_SOURCE), &[a(Some(S1), Some(S2), None), b]),
+                "differs from the download",
+            ),
+            (
+                v2("t", Some(V2_SOURCE), &[a(None, Some(S1), None), b]),
+                "no valid SHA-256",
+            ),
+            (
+                v2("t", Some(V2_SOURCE), &[a(Some(S1), None, None), b]),
+                "no valid SHA-256",
+            ),
+            (
+                v2(
+                    "t",
+                    Some(V2_SOURCE),
+                    &[a(Some("abc"), Some("abc"), None), b],
+                ),
+                "no valid SHA-256",
+            ),
+            (
+                v2("t", Some(V2_SOURCE), &[a(Some(S1), Some(S1), None)]),
+                "b.insv",
+            ),
+            (
+                v2(
+                    "t",
+                    Some(V2_SOURCE),
+                    &[
+                        a(Some(S1), Some(S1), None),
+                        b,
+                        ("c.insv", 5, Some(S1), Some(S1), None),
+                    ],
+                ),
+                "not a file of the cloud item",
+            ),
+            (
+                v2(
+                    "t",
+                    Some(V2_SOURCE),
+                    &[a(Some(S1), Some(S1), None), a(Some(S1), Some(S1), None), b],
+                ),
+                "listed twice",
+            ),
+            (
+                v2(
+                    "t",
+                    Some(V2_SOURCE),
+                    &[("a.insv", 11, Some(S1), Some(S1), None), b],
+                ),
+                "size 11",
+            ),
+            (
+                v2(
+                    "t",
+                    Some(V2_SOURCE),
+                    &[a(Some(S1), Some(S1), Some("zz")), b],
+                ),
+                "invalid MD5",
+            ),
+        ];
+        let cloud = vec![item("t", no_md5())];
+        for (m, want) in &cases {
+            match &plan(&[id("t")], &cloud, Some(m)).decisions[0].verdict {
+                Err(Refusal::ManifestMismatch(why)) => {
+                    assert!(why.contains(want), "{why} !~ {want}")
+                }
+                other => panic!("expected mismatch containing {want}, got {other:?}"),
+            }
+        }
+        // An MD5 given on both sides must agree.
+        let cloud = vec![item(
+            "t",
+            vec![fp("a.insv", 10, Some(A)), fp("b.insv", 20, None)],
+        )];
+        let m = v2("t", Some(V2_SOURCE), &[a(Some(S1), Some(S1), Some(B)), b]);
+        assert!(matches!(
+            &plan(&[id("t")], &cloud, Some(&m)).decisions[0].verdict,
+            Err(Refusal::ManifestMismatch(w)) if w.contains("MD5 differs")
+        ));
+        let m = v2("t", Some(V2_SOURCE), &[a(Some(S1), Some(S1), Some(A)), b]);
+        assert!(plan(&[id("t")], &cloud, Some(&m)).decisions[0]
+            .verdict
+            .is_ok());
+        // Unverified file or empty NAS path: refused as in version 1.
+        let mut m = good_v2();
+        m.items[0].files[0].verified = false;
+        assert!(
+            plan(&[id("t")], &[item("t", no_md5())], Some(&m)).decisions[0]
+                .verdict
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn v2_still_needs_a_sound_cloud_listing() {
+        let m = good_v2();
+        let bad: Vec<CloudItem> = vec![
+            CloudItem {
+                consistent: false,
+                ..item("t", no_md5())
+            },
+            item("t", vec![]),
+            item("t", vec![fp("a.insv", 0, None), fp("b.insv", 20, None)]),
+            item("t", vec![fp("a.insv", 10, None), fp("a.insv", 20, None)]),
+        ];
+        for c in bad {
+            assert_eq!(
+                plan(&[id("t")], &[c], Some(&m)).decisions[0].verdict,
+                Err(Refusal::IncompleteChecksums)
+            );
+        }
+        // A cloud sibling still never counts without MD5s, even with a v2 manifest.
+        let cloud = vec![item("t", no_md5()), item("k", no_md5())];
+        let m = v2("x", Some(V2_SOURCE), &[]);
+        assert_eq!(
+            plan(&[id("t")], &cloud, Some(&m)).decisions[0].verdict,
+            Err(Refusal::IncompleteChecksums)
+        );
+        // Recheck uses the same rule.
+        assert!(
+            recheck(&id("t"), &[item("t", no_md5())], &[], Some(&good_v2()))
+                .verdict
+                .is_ok()
+        );
+    }
+
     #[test]
     fn manifest_parse_checks_version() {
         assert!(Manifest::parse(r#"{"version":1,"items":[]}"#).is_ok());
-        assert!(Manifest::parse(r#"{"version":2,"items":[]}"#)
+        assert!(Manifest::parse(r#"{"version":2,"items":[]}"#).is_ok());
+        assert!(Manifest::parse(r#"{"version":3,"items":[]}"#)
             .unwrap_err()
-            .contains("version 2"));
+            .contains("version 3"));
+        // A version 1 file without "md5" parses but can never pass.
+        let m = Manifest::parse(
+            r#"{"version":1,"items":[{"media_id":"t","files":[{"file_name":"a","size":1,"nas_path":"/a","verified":true}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(m.items[0].files[0].md5, None);
         assert!(Manifest::parse("not json")
             .unwrap_err()
             .starts_with("bad manifest"));
@@ -992,9 +1368,10 @@ mod tests {
             assert!(!e.to_string().is_empty());
         }
         assert!(Evidence::NasManifest {
-            nas_paths: vec!["/a".into()]
+            nas_paths: vec!["/a".into()],
+            proof: "SHA-256 + size",
         }
         .to_string()
-        .contains('1'));
+        .contains("1 file(s), SHA-256 + size"));
     }
 }

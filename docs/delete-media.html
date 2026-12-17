@@ -168,6 +168,12 @@
    "md5": "0123456789abcdef0123456789abcdef",
    "nas_path": "/volume1/07_Camera_Imports/.../VID_..._00_014.insv",
    "verified": true}]}]}</pre>
+<p><b>NAS manifest version 2</b> (SHA-256, owner-approved 2026-12-17), for items the cloud gives no MD5 for: only for files downloaded from that cloud item. Each file gives <code>sha256_downloaded</code> and <code>sha256_nas</code>, which must be valid and equal; the item says <code>"source": "cloud_download"</code>; every cloud file is listed once with the cloud's exact name and size, nothing extra; an MD5 given on both sides must agree. Weaker than version 1: the cloud never confirms the hash, so the link to the cloud item is each file's name and exact size. A cloud sibling without MD5s still never counts.</p>
+<pre>{"version": 2, "items": [{"media_id": "abc123", "source": "cloud_download", "files": [
+  {"file_name": "VID_..._00_014.insv", "size": 123456,
+   "sha256_downloaded": "…64 hex…", "sha256_nas": "…64 hex…",
+   "nas_path": "/volume1/07_Camera_Imports/.../VID_..._00_014.insv",
+   "verified": true}]}]}</pre>
 <p>Same name but a different size or MD5 is never a duplicate, and neither is a smaller item whose files are a subset of a bigger one: those need a NAS manifest after the bigger copy is verified on the NAS.</p>
 </details>
 
@@ -191,6 +197,7 @@
 <li><b>Recycle bin only:</b> purged by Insta360 after its retention period; restore before then. The bin may count against storage until purged.</li>
 <li><b>No bulk, no filters:</b> at most 5 explicit ids; finding duplicates is the inventory's job.</li>
 <li><b>Needs the cloud's MD5s:</b> items with a file lacking an MD5 can't be deleted on sibling evidence.</li>
+<li><b>Version 2 manifests are weaker:</b> the cloud gives no hash for those items, so the NAS copy is tied to the cloud item by name and exact size only.</li>
 <li><b>NAS manifest trusted as written:</b> checked for completeness and a match with the cloud, not re-hashed.</li>
 <li><b>Not atomic across ids:</b> one at a time, stops at the first failure; output and log name what was done.</li>
 <li><b>Listings can lag:</b> bin items never count as live. Without a server total only an empty bin counts as complete, so once anything is in the bin only NAS-manifest evidence works.</li>
@@ -209,12 +216,12 @@ instapi360 --region us recycle-bin                          # look</pre>
 <table>
 <tr><th>Option</th><th>Meaning</th></tr>
 <tr><td><code>--yes-delete</code></td><td>Do it; otherwise a dry run.</td></tr>
-<tr><td><code>--manifest PATH</code></td><td>NAS manifest (JSON v1) as evidence.</td></tr>
+<tr><td><code>--manifest PATH</code></td><td>NAS manifest (JSON v1 with MD5s, or v2 with SHA-256s of cloud downloads) as evidence.</td></tr>
 <tr><td><code>--max N</code></td><td>Cap, 1 to 5 (default 5).</td></tr>
 <tr><td><code>--audit-log PATH</code></td><td>JSON lines, appended. Default <code>delete-audit.jsonl</code> in the config directory.</td></tr>
 </table>
 <p>Audit fields: <code>time_utc</code>, <code>event</code> (<code>run_start</code> with ids, <code>yes_delete</code>, <code>max</code>, manifest path and SHA-256; <code>gather_failed</code>, <code>dry_run</code>, <code>planned</code>, <code>bin_incomplete</code>, <code>recheck_failed</code>, <code>refused_on_recheck</code>, <code>intent</code>, <code>recycled</code>, <code>failed</code>, <code>kept_copy_lost</code>, <code>verified</code>, <code>verify_failed</code>, <code>restore_intent</code>, <code>restored</code>, <code>restore_failed</code>), <code>media_id</code>, <code>name</code>, <code>files</code>, <code>evidence</code>, <code>detail</code>. URLs redacted, no tokens.</p>
-<p>Tests: 26 rule tests (<code>delete_guard.rs</code>), 5 parser tests and 10 HTTP tests against a local fake server (<code>client.rs</code>, <code>tests/recycle_http.rs</code>), 31 command-flow tests with an in-memory cloud (<code>delete_cmd.rs</code>).</p>
+<p>Tests: 29 rule tests (<code>delete_guard.rs</code>), 5 parser tests and 10 HTTP tests against a local fake server (<code>client.rs</code>, <code>tests/recycle_http.rs</code>), 32 command-flow tests with an in-memory cloud (<code>delete_cmd.rs</code>).</p>
 </details>
 </main>
 <script>

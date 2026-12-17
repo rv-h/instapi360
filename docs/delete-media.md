@@ -37,7 +37,7 @@ instapi360 --region us recycle-bin
 | Option | Meaning |
 |---|---|
 | `--yes-delete` | Do it. Without it the command is a dry run. |
-| `--manifest PATH` | NAS import manifest (JSON, version 1) used as evidence. |
+| `--manifest PATH` | NAS import manifest (JSON, version 1 with MD5s or version 2 with SHA-256s) used as evidence. |
 | `--max N` | Per-run cap, 1 to 5 (default 5). A value above 5 is refused. |
 | `--audit-log PATH` | Audit log (JSON lines, appended). Default: `delete-audit.jsonl` in the config directory (`~/.config/instapi360/` on Linux, `~/Library/Application Support/com.instapi360.instapi360/` on macOS). |
 
@@ -119,6 +119,27 @@ NAS import after it hashed the NAS files; this command does not read the NAS.
      "verified": true}]}]}
 ```
 
+**NAS manifest version 2 (SHA-256, owner-approved 2026-12-17).** For items the
+cloud reports no MD5 for (most older X5 items). Only for files downloaded from
+that cloud item: each file gives `sha256_downloaded` (the bytes the cloud
+served) and `sha256_nas` (the NAS copy), which must be valid and equal; the
+item says `"source": "cloud_download"`. Every cloud file must be listed once,
+with the cloud's exact name and size, and nothing extra; an MD5 given on both
+sides must agree. The cloud listing itself must still be sound (files agree
+with the listing, every size above 0, no repeated names). Weaker than version
+1: the cloud never confirms the hash, so the link to the cloud item is the
+name and exact size of each file. A cloud sibling without MD5s still never
+counts.
+
+```json
+{"version": 2, "items": [
+  {"media_id": "abc123", "source": "cloud_download", "files": [
+    {"file_name": "VID_20261005_180836_00_014.insv", "size": 123456,
+     "sha256_downloaded": "…64 hex…", "sha256_nas": "…64 hex…",
+     "nas_path": "/volume1/07_Camera_Imports/.../VID_20261005_180836_00_014.insv",
+     "verified": true}]}]}
+```
+
 A cloud sibling is checked first; the manifest is used only when no sibling
 qualifies.
 
@@ -171,7 +192,8 @@ no such variant), so nothing here can empty the bin.
 - **No bulk, no filters.** At most 5 explicit ids per run; no `all`, name
   patterns, dates or sizes. Finding duplicates is the inventory's job.
 - **Evidence is only as good as the cloud's MD5s.** Items whose files lack an
-  MD5 cannot be deleted on sibling evidence. Same name but a different size or
+  MD5 cannot be deleted on sibling evidence, only with a version 2 manifest,
+  which ties the NAS copy to the cloud item by name and exact size alone. Same name but a different size or
   MD5 is never treated as a duplicate (likely re-exports or other recordings).
 - **The NAS manifest is trusted as written.** This command checks that it is
   complete and matches the cloud; it does not re-hash NAS files.
@@ -209,9 +231,9 @@ warning goes to stderr.
 
 | Piece | File | Tests |
 |---|---|---|
-| Rules (pure, no I/O) | `crates/instapi360-cloud/src/delete_guard.rs` | 26 unit tests: ids, sibling and last-copy rules, size 0 and listing mismatch, manifest rules, re-check |
+| Rules (pure, no I/O) | `crates/instapi360-cloud/src/delete_guard.rs` | 29 unit tests: ids, sibling and last-copy rules, size 0 and listing mismatch, manifest rules (version 1 and 2), re-check |
 | Endpoints | `crates/instapi360-cloud/src/client.rs` (`recycle_media`, `recover_media`, `list_recycle_bin`, `EditAction`, `redact_urls`) | 5 unit tests (`coverMd5` ignored, no signed query in a file name, URL redaction, strict bin parsing); 10 tests in `tests/recycle_http.rs` (plus 16 read and download tests in `tests/api_http.rs`): exact method, path, body and headers against a local fake server; error envelope, 401, non-JSON, explicit success needed, URLs redacted |
-| Command flow | `crates/instapi360-cli/src/delete_cmd.rs` | 31 tests with an in-memory cloud: dry run calls nothing, real run audits and verifies, refusals call nothing, API failure, silent no-op, kept copy changing mid-run, kept copy in the bin behind a lagging listing, kept copy recycled concurrently (restored at once), incomplete bin turns off cloud-copy evidence, manifest run with an unprovable bin, dropped file, manifest evidence, audit write failures, restore checked, run lock |
+| Command flow | `crates/instapi360-cli/src/delete_cmd.rs` | 32 tests with an in-memory cloud: dry run calls nothing, real run audits and verifies, refusals call nothing, API failure, silent no-op, kept copy changing mid-run, kept copy in the bin behind a lagging listing, kept copy recycled concurrently (restored at once), incomplete bin turns off cloud-copy evidence, manifest run with an unprovable bin, dropped file, manifest evidence (version 1 and 2), audit write failures, restore checked, run lock |
 
 ## Using it from the ingest drain
 
