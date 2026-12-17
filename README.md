@@ -55,6 +55,16 @@ The `login` command is behind the **`login`** cargo feature, **on by default**.
 It pulls a Chrome-automation dependency; for a lean, token-import-only build:
 `cargo build --no-default-features`.
 
+## Deleting duplicates (guarded)
+`instapi360 delete <mediaId>...` moves proven duplicates to the cloud **recycle
+bin** (never further; undo with `instapi360 restore <mediaId>`). It is a dry run
+unless `--yes-delete` is given, takes 1 to 5 explicit ids, and refuses the whole
+run unless every id has an identical copy that stays in the cloud (same file
+names, sizes and MD5s) or a verified NAS manifest entry. Every step goes to an
+audit log. See [docs/delete-media.md](docs/delete-media.md) (and the
+illustrated [docs/delete-media.html](docs/delete-media.html)) for the rules and
+limitations; the endpoint is unofficial.
+
 ## Signing in
 
 **Requirement:** Chrome or Chromium installed (used only for the login window;

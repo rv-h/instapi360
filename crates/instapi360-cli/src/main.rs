@@ -5,6 +5,7 @@
 //! the session renews itself headlessly via `/account/v2/refreshToken` — no
 //! repeated login. Credential `login` is blocked by reCAPTCHA and is a stub.
 
+mod delete_cmd;
 #[cfg(feature = "login")]
 mod login;
 mod store;
@@ -103,6 +104,43 @@ enum Command {
         #[arg(long)]
         resume: bool,
     },
+    /// Move duplicate media to the cloud recycle bin, with guards.
+    ///
+    /// A dry run unless `--yes-delete` is given. Takes 1 to 5 explicit media
+    /// ids (never `all` or a pattern). Each id needs evidence that a copy
+    /// survives: an identical item (same file names, sizes and MD5s) that stays
+    /// in the cloud, or a `--manifest` entry proving a verified NAS copy. If any
+    /// id is refused, nothing is deleted. Never empties the recycle bin; undo
+    /// with `restore`. Every step is appended to the audit log.
+    Delete {
+        /// Explicit media ids (1 to 5).
+        #[arg(required = true, num_args = 1..)]
+        media_ids: Vec<String>,
+        /// Actually move the items to the recycle bin (otherwise a dry run).
+        #[arg(long)]
+        yes_delete: bool,
+        /// NAS import manifest (JSON, version 1) proving verified NAS copies.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Per-run cap, 1 to 5.
+        #[arg(long, default_value_t = 5)]
+        max: usize,
+        /// Audit log (JSON lines, appended). Default: the config directory's
+        /// `delete-audit.jsonl`.
+        #[arg(long)]
+        audit_log: Option<PathBuf>,
+    },
+    /// Move media back out of the cloud recycle bin (undo `delete`).
+    Restore {
+        /// Explicit media ids (1 to 5).
+        #[arg(required = true, num_args = 1..)]
+        media_ids: Vec<String>,
+        /// Audit log (JSON lines, appended).
+        #[arg(long)]
+        audit_log: Option<PathBuf>,
+    },
+    /// List the cloud recycle bin (`id<TAB>size<TAB>name`).
+    RecycleBin,
     /// Download a media item (or `all`) to a directory.
     Download {
         /// A `mediaId`, or the literal `all`.
@@ -308,9 +346,89 @@ async fn main() -> Result<()> {
                 .await
                 .context("resolving parts")?;
             for p in parts {
-                let name: String = p.file_name.chars().map(|c| if c.is_control() { '_' } else { c }).collect();
-                println!("{}\t{}\t{}", name, p.size, p.md5.unwrap_or_else(|| "-".into()));
+                let name: String = p
+                    .file_name
+                    .chars()
+                    .map(|c| if c.is_control() { '_' } else { c })
+                    .collect();
+                println!(
+                    "{}\t{}\t{}",
+                    name,
+                    p.size,
+                    p.md5.unwrap_or_else(|| "-".into())
+                );
             }
+        }
+
+        Command::Delete {
+            media_ids,
+            yes_delete,
+            manifest,
+            max,
+            audit_log,
+        } => {
+            let manifest = match manifest {
+                Some(p) => {
+                    let text = std::fs::read_to_string(p)
+                        .with_context(|| format!("reading manifest {}", p.display()))?;
+                    Some(
+                        instapi360_cloud::delete_guard::Manifest::parse(&text)
+                            .map_err(|e| anyhow!(e))?,
+                    )
+                }
+                None => None,
+            };
+            let args = delete_cmd::DeleteArgs {
+                ids: media_ids.clone(),
+                max: *max,
+                manifest,
+                yes_delete: *yes_delete,
+            };
+            // Check the ids before touching the network or the token.
+            instapi360_cloud::delete_guard::validate_ids(&args.ids, args.max)
+                .map_err(|e| anyhow!("{e}"))?;
+            let session = ensure_fresh(&client, &store).await?;
+            let mut log = open_audit(audit_log.as_deref(), &dir)?;
+            let mut out = std::io::stdout();
+            delete_cmd::run_delete(
+                &client,
+                &session,
+                &args,
+                delete_cmd::Sinks {
+                    out: &mut out,
+                    audit: &mut log,
+                },
+            )
+            .await?;
+        }
+
+        Command::Restore {
+            media_ids,
+            audit_log,
+        } => {
+            instapi360_cloud::delete_guard::validate_ids(
+                media_ids,
+                instapi360_cloud::delete_guard::MAX_PER_RUN,
+            )
+            .map_err(|e| anyhow!("{e}"))?;
+            let session = ensure_fresh(&client, &store).await?;
+            let mut log = open_audit(audit_log.as_deref(), &dir)?;
+            let mut out = std::io::stdout();
+            delete_cmd::run_restore(
+                &client,
+                &session,
+                media_ids,
+                delete_cmd::Sinks {
+                    out: &mut out,
+                    audit: &mut log,
+                },
+            )
+            .await?;
+        }
+
+        Command::RecycleBin => {
+            let session = ensure_fresh(&client, &store).await?;
+            delete_cmd::run_recycle_bin(&client, &session, &mut std::io::stdout()).await?;
         }
 
         Command::DownloadUrl { url, out, resume } => {
@@ -471,6 +589,21 @@ async fn download_one(
     }
     println!("Saved {} part(s) to {}", parts.len(), asset_dir.display());
     Ok(())
+}
+
+/// Open the append-only audit log (created if missing).
+fn open_audit(path: Option<&std::path::Path>, dir: &std::path::Path) -> Result<std::fs::File> {
+    let p = path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.join("delete-audit.jsonl"));
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&p)
+        .with_context(|| format!("opening audit log {}", p.display()))
 }
 
 fn human_size(bytes: u64) -> String {
