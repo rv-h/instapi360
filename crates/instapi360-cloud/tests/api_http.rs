@@ -353,3 +353,17 @@ async fn download_errors() {
         "{e}"
     );
 }
+
+#[tokio::test]
+async fn read_error_messages_are_redacted() {
+    let (base, _rx) = fake(vec![(
+        200,
+        r#"{"code":9,"msg":"retry https://cdn.example/x?Signature=SECRET"}"#,
+    )]);
+    let e = client(&base)
+        .profile(&session())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(!e.contains("SECRET") && e.contains("<url>"), "{e}");
+}

@@ -159,14 +159,12 @@ impl CloudItem {
     }
 
     /// Cross-check against the file names the listing gave for this item. An
-    /// empty `listed` (the listing had no names) checks nothing.
+    /// empty `listed` (the listing gave no names) also marks the item
+    /// inconsistent: without names nothing proves no file was dropped.
     pub fn check_listed<'a>(mut self, listed: impl IntoIterator<Item = &'a str>) -> Self {
         let listed: BTreeSet<&str> = listed.into_iter().collect();
-        if !listed.is_empty() {
-            let resolved: BTreeSet<&str> =
-                self.files.iter().map(|f| f.file_name.as_str()).collect();
-            self.consistent &= resolved == listed;
-        }
+        let resolved: BTreeSet<&str> = self.files.iter().map(|f| f.file_name.as_str()).collect();
+        self.consistent &= !listed.is_empty() && resolved == listed;
         self
     }
 
@@ -719,13 +717,13 @@ mod tests {
         let k = item("k", dup()).check_listed(["VID_1_00_001.insv"]);
         let cloud = vec![item("t", dup()), k];
         assert!(!plan(&[id("t")], &cloud, None).approved());
-        // Matching or absent listing names keep it consistent.
+        // Matching names keep it consistent; absent names do not.
         assert!(
             item("t", dup())
                 .check_listed(["LRV_1_01_001.lrv", "VID_1_00_001.insv"])
                 .consistent
         );
-        assert!(item("t", dup()).check_listed([]).consistent);
+        assert!(!item("t", dup()).check_listed([]).consistent);
     }
 
     #[test]

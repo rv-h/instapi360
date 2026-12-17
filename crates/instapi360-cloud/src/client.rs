@@ -195,7 +195,7 @@ impl Client {
         if !env.is_ok() {
             let code = env.code.unwrap_or(-1);
             // The API uses a dedicated code for token expiry; treat as auth.
-            let msg = env.message.unwrap_or_default();
+            let msg = redact_urls(&env.message.unwrap_or_default());
             if code == 401 || msg.to_lowercase().contains("token") {
                 return Err(Error::Auth(format!("api code {code}: {msg}")));
             }

@@ -53,12 +53,13 @@ output says which ids, if any, were already moved to the bin.
 2. **Gather fresh cloud data.** Take the run lock (`delete.lock` in the
    config directory; a second run on the same machine is refused). List every
    cloud item and the recycle bin; anything in the bin is never live, even if
-   a lagging listing still shows it. Pick the targets and every item that
+   a lagging listing still shows it, and a bin listing that does not reach its
+   reported total stops the run (it could hide a kept copy). Pick the targets and every item that
    shares a target's name or one of its file names, and resolve the files of
    each (name, size, file MD5). The resolved file names must equal the
    listing's file names for that item, otherwise the item can neither be
    deleted nor be the kept copy (a file dropped from one answer would
-   otherwise go unnoticed). Signed download URLs are dropped; URLs are also
+   otherwise go unnoticed); a listing that gives no file names refuses too. Signed download URLs are dropped; URLs are also
    redacted from every error message and audit line.
 3. **Decide every id** (`delete_guard::plan`). An id is approved only with
    evidence (next section). One refusal refuses the whole run, so nothing is
@@ -75,11 +76,12 @@ output says which ids, if any, were already moved to the bin.
       `{"mediaId": "<id>", "action": "to_recycle"}`; success needs a 2xx
       status and an explicit `code: 0` (a body like `{}` is a failure);
    4. write `recycled` (or `failed` and stop);
-   5. verify: the id is in the recycle bin; the kept copy is live, not in the
-      bin, and resolves with the same files, otherwise the id is restored at
-      once (`kept_copy_lost`, then `restored` or `restore_failed`) and the run
-      stops; and the id is gone from a listing whose reported total was
-      reached (an incomplete listing stops the run). Write `verified` (or
+   5. verify, kept copy first: it must be live, not in the bin, and resolve
+      with the same files, otherwise the id is restored at once and the
+      restore itself is checked (`kept_copy_lost`, then `restored` or
+      `restore_failed` with the manual command) and the run stops; then the
+      id must be in the recycle bin and gone from a listing whose reported
+      total was reached (an incomplete listing stops the run). Write `verified` (or
       `verify_failed` and stop).
 
 ## Evidence rules
@@ -198,8 +200,8 @@ warning goes to stderr.
 | Piece | File | Tests |
 |---|---|---|
 | Rules (pure, no I/O) | `crates/instapi360-cloud/src/delete_guard.rs` | 26 unit tests: ids, sibling and last-copy rules, size 0 and listing mismatch, manifest rules, re-check |
-| Endpoints | `crates/instapi360-cloud/src/client.rs` (`recycle_media`, `recover_media`, `list_recycle_bin`, `EditAction`, `redact_urls`) | 3 unit tests (`coverMd5` ignored, no signed query in a file name, URL redaction); 10 tests in `tests/recycle_http.rs`: exact method, path, body and headers against a local fake server; error envelope, 401, non-JSON, explicit success needed, URLs redacted |
-| Command flow | `crates/instapi360-cli/src/delete_cmd.rs` | 24 tests with an in-memory cloud: dry run calls nothing, real run audits and verifies, refusals call nothing, API failure, silent no-op, kept copy changing mid-run, kept copy in the bin behind a lagging listing, kept copy recycled concurrently (restored at once), incomplete listing, dropped file, manifest evidence, audit write failures, restore checked, run lock |
+| Endpoints | `crates/instapi360-cloud/src/client.rs` (`recycle_media`, `recover_media`, `list_recycle_bin`, `EditAction`, `redact_urls`) | 3 unit tests (`coverMd5` ignored, no signed query in a file name, URL redaction); 10 tests in `tests/recycle_http.rs` (plus 16 read and download tests in `tests/api_http.rs`): exact method, path, body and headers against a local fake server; error envelope, 401, non-JSON, explicit success needed, URLs redacted |
+| Command flow | `crates/instapi360-cli/src/delete_cmd.rs` | 27 tests with an in-memory cloud: dry run calls nothing, real run audits and verifies, refusals call nothing, API failure, silent no-op, kept copy changing mid-run, kept copy in the bin behind a lagging listing, kept copy recycled concurrently (restored at once), incomplete listing, dropped file, manifest evidence, audit write failures, restore checked, run lock |
 
 ## Using it from the ingest drain
 

@@ -172,10 +172,15 @@ async fn resolve<O: CloudOps>(ops: &O, s: &Session, items: &[&Media]) -> Result<
     Ok(out)
 }
 
+/// The ids in the recycle bin. Fails closed: an incomplete bin listing could
+/// hide a kept copy that is already in the bin.
 async fn bin_ids<O: CloudOps>(ops: &O, s: &Session) -> Result<HashSet<MediaId>> {
     let bin = list_all(|c| ops.recycle_page(s, c))
         .await
         .context("listing the recycle bin")?;
+    if !bin.complete {
+        bail!("the recycle bin listing came back incomplete (no total, or fewer items than its total); stopped");
+    }
     Ok(bin.items.into_iter().map(|m| m.id).collect())
 }
 
@@ -353,6 +358,40 @@ async fn verify<O: CloudOps>(
     d: &Decision,
     log: &mut dyn Write,
 ) -> Result<()> {
+    // The kept copy first: if it is gone, undo this id before anything else.
+    if let Ok(Evidence::CloudSibling { kept }) = &d.verdict {
+        let why = match (
+            bin_ids(ops, s).await,
+            list_all(|c| ops.list_page(s, c)).await,
+        ) {
+            (Ok(bin), Ok(listing)) => kept_intact(ops, s, kept, d, &listing, &bin).await.err(),
+            (Err(e), _) | (_, Err(e)) => Some(format!(
+                "kept copy {kept} could not be checked ({})",
+                redact_urls(&format!("{e:#}"))
+            )),
+        };
+        if let Some(why) = why {
+            audit_or_warn(log, "kept_copy_lost", Some(d), &why);
+            return match recover_checked(ops, s, &d.id).await {
+                Ok(()) => {
+                    audit_or_warn(log, "restored", Some(d), "automatic: kept copy not intact");
+                    Err(anyhow!(
+                        "{why}; {} was restored from the recycle bin; stopped",
+                        d.id
+                    ))
+                }
+                Err(e) => {
+                    let e = redact_urls(&format!("{e:#}"));
+                    audit_or_warn(log, "restore_failed", Some(d), &e);
+                    Err(anyhow!(
+                        "{why}; restoring {} FAILED ({e}): restore it with `instapi360 restore {}`",
+                        d.id,
+                        d.id
+                    ))
+                }
+            };
+        }
+    }
     let bin = bin_ids(ops, s).await?;
     if !bin.contains(&d.id) {
         bail!("{} is not in the recycle bin after the call; stopped", d.id);
@@ -360,31 +399,24 @@ async fn verify<O: CloudOps>(
     let listing = list_all(|c| ops.list_page(s, c))
         .await
         .context("listing cloud media")?;
-    if let Ok(Evidence::CloudSibling { kept }) = &d.verdict {
-        if let Err(why) = kept_intact(ops, s, kept, d, &listing, &bin).await {
-            audit_or_warn(log, "kept_copy_lost", Some(d), &why);
-            match ops.recover(s, &d.id).await {
-                Ok(()) => {
-                    audit_or_warn(log, "restored", Some(d), "automatic: kept copy not intact");
-                    bail!("{why}; {} was restored from the recycle bin; stopped", d.id);
-                }
-                Err(e) => {
-                    audit_or_warn(log, "restore_failed", Some(d), &e.to_string());
-                    bail!(
-                        "{why}; restoring {} FAILED ({}): restore it with `instapi360 restore {}`",
-                        d.id,
-                        redact_urls(&e.to_string()),
-                        d.id
-                    );
-                }
-            }
-        }
-    }
     if !listing.complete {
         bail!("{} is in the recycle bin, but the cloud listing came back incomplete, so its removal from the listing can't be confirmed; stopped", d.id);
     }
     if listing.items.iter().any(|m| m.id == d.id) {
         bail!("{} is still listed after the call; stopped", d.id);
+    }
+    Ok(())
+}
+
+/// Call `recover` and check the item is back: out of the bin and listed.
+async fn recover_checked<O: CloudOps>(ops: &O, s: &Session, id: &MediaId) -> Result<()> {
+    ops.recover(s, id).await?;
+    let bin = bin_ids(ops, s).await?;
+    let listing = list_all(|c| ops.list_page(s, c))
+        .await
+        .context("listing cloud media")?;
+    if bin.contains(id) || !listing.items.iter().any(|m| &m.id == id) {
+        bail!("{id} is not back in the cloud listing (or still in the recycle bin) after the call");
     }
     Ok(())
 }
@@ -439,17 +471,10 @@ pub async fn run_restore<O: CloudOps>(
             verdict: Err(delete_guard::Refusal::NoEvidence),
         };
         audit(log, "restore_intent", Some(&d), "recover")?;
-        if let Err(e) = ops.recover(s, id).await {
-            audit_or_warn(log, "restore_failed", Some(&d), &e.to_string());
-            bail!("restoring {id} failed ({})", redact_urls(&e.to_string()));
-        }
-        let bin = bin_ids(ops, s).await?;
-        let listing = list_all(|c| ops.list_page(s, c))
-            .await
-            .context("listing cloud media")?;
-        if bin.contains(id) || !listing.items.iter().any(|m| &m.id == id) {
-            audit_or_warn(log, "restore_failed", Some(&d), "not live after the call");
-            bail!("{id} is not back in the cloud listing (or still in the recycle bin) after the call");
+        if let Err(e) = recover_checked(ops, s, id).await {
+            let e = redact_urls(&format!("{e:#}"));
+            audit_or_warn(log, "restore_failed", Some(&d), &e);
+            bail!("restoring {id} failed: {e}");
         }
         audit(log, "restored", Some(&d), "")?;
         writeln!(out, "restored {id}")?;
@@ -498,6 +523,8 @@ mod tests {
         concurrent_recycle: Option<String>,
         recover_does_nothing: bool,
         fail_recover: bool,
+        /// The bin listing reports a larger total than it returns.
+        short_bin: bool,
     }
 
     fn part(n: &str, size: u64, md5: Option<&str>) -> FilePart {
@@ -649,7 +676,11 @@ mod tests {
             _: &Session,
             _: PageCursor,
         ) -> instapi360_cloud::Result<MediaPage> {
-            Ok(page(self.bin.borrow().clone()))
+            let mut p = page(self.bin.borrow().clone());
+            if self.short_bin {
+                p.total = p.total.map(|t| t + 1);
+            }
+            Ok(p)
         }
     }
 
@@ -996,6 +1027,56 @@ mod tests {
             ev.contains(&"kept_copy_lost".to_string()) && ev.contains(&"restored".to_string()),
             "{ev:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn incomplete_bin_listing_fails_closed() {
+        let f = Fake {
+            short_bin: true,
+            ..Fake::dupes()
+        };
+        let r = run(&f, args(&["dupe"], true)).await;
+        assert!(
+            r.res
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("listing cloud media")
+                || r.res.as_ref().unwrap_err().chain().any(|c| c
+                    .to_string()
+                    .contains("recycle bin listing came back incomplete"))
+        );
+        assert!(f.recycles().is_empty());
+        assert!(events(&r).contains(&"gather_failed".to_string()));
+    }
+
+    #[tokio::test]
+    async fn automatic_restore_that_does_nothing_is_reported() {
+        let f = Fake {
+            concurrent_recycle: Some("keep".into()),
+            recover_does_nothing: true,
+            ..Fake::dupes()
+        };
+        let r = run(&f, args(&["dupe"], true)).await;
+        let e = r.res.as_ref().unwrap_err().to_string();
+        assert!(e.contains("FAILED") && e.contains("not back"), "{e}");
+        let ev = events(&r);
+        assert!(
+            ev.contains(&"restore_failed".to_string()) && !ev.contains(&"restored".to_string()),
+            "{ev:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn kept_copy_is_checked_even_if_bin_lags() {
+        // The recycled id is not visible in the bin yet, and the kept copy
+        // vanished: the kept-copy check still runs first and restores.
+        let f = Fake {
+            concurrent_recycle: Some("keep".into()),
+            ..Fake::dupes()
+        };
+        let r = run(&f, args(&["dupe"], true)).await;
+        assert!(events(&r).contains(&"kept_copy_lost".to_string()));
     }
 
     #[tokio::test]
