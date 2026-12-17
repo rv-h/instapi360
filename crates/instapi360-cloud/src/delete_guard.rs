@@ -569,7 +569,7 @@ fn manifest_verdict(
 
 /// Version 2: files downloaded from this cloud item and hashed (SHA-256) both
 /// as downloaded and on the NAS. Matched to the cloud one-to-one by name and
-/// exact size; an MD5 given on both sides must agree.
+/// exact size; every file the cloud gives an MD5 for must carry the same MD5.
 fn manifest_v2_verdict(
     entry: &ManifestItem,
     cloud_set: &BTreeSet<Fingerprint>,
@@ -610,9 +610,17 @@ fn manifest_v2_verdict(
         if f.md5.is_some() && normalise_md5(f.md5.as_deref()).is_none() {
             return mismatch(format!("{name} has an invalid MD5"));
         }
-        if let (Some(cm), Some(nm)) = (&c.md5, normalise_md5(f.md5.as_deref())) {
-            if cm != &nm {
-                return mismatch(format!("{name}: MD5 differs from the cloud's"));
+        // Where the cloud gives an MD5 it must be matched: version 2 never
+        // proves a file by name and size alone when a stronger check exists.
+        if let Some(cm) = &c.md5 {
+            match normalise_md5(f.md5.as_deref()) {
+                Some(nm) if &nm == cm => {}
+                Some(_) => return mismatch(format!("{name}: MD5 differs from the cloud's")),
+                None => {
+                    return mismatch(format!(
+                        "{name}: the cloud gives an MD5, so the manifest must give it too"
+                    ))
+                }
             }
         }
     }
@@ -1161,14 +1169,23 @@ mod tests {
             "{:?}",
             d.verdict
         );
-        // Same item with MD5s on the cloud side: still provable (MD5 not given).
+        // A file with a cloud MD5 needs that MD5 in the manifest too, also when
+        // every file has one (v2 never falls back to name and size there).
         let cloud = vec![item(
             "t",
             vec![fp("a.insv", 10, Some(A)), fp("b.insv", 20, None)],
         )];
+        assert!(matches!(
+            &plan(&[id("t")], &cloud, Some(&good_v2())).decisions[0].verdict,
+            Err(Refusal::ManifestMismatch(w)) if w.contains("must give it too")
+        ));
+        let cloud = vec![item(
+            "t",
+            vec![fp("a.insv", 10, Some(A)), fp("b.insv", 20, Some(B))],
+        )];
         assert!(plan(&[id("t")], &cloud, Some(&good_v2())).decisions[0]
             .verdict
-            .is_ok());
+            .is_err());
         // v1 still refuses an item without cloud MD5s.
         let m1 = manifest_for("t", &[("a.insv", 10, A, true), ("b.insv", 20, B, true)]);
         let cloud = vec![item("t", no_md5())];
@@ -1263,7 +1280,7 @@ mod tests {
                 other => panic!("expected mismatch containing {want}, got {other:?}"),
             }
         }
-        // An MD5 given on both sides must agree.
+        // A cloud MD5 must be matched exactly.
         let cloud = vec![item(
             "t",
             vec![fp("a.insv", 10, Some(A)), fp("b.insv", 20, None)],
@@ -1285,6 +1302,12 @@ mod tests {
                 .verdict
                 .is_err()
         );
+        let mut m = good_v2();
+        m.items[0].files[1].nas_path = " ".into();
+        assert!(matches!(
+            &plan(&[id("t")], &[item("t", no_md5())], Some(&m)).decisions[0].verdict,
+            Err(Refusal::ManifestMismatch(w)) if w.contains("no NAS path")
+        ));
     }
 
     #[test]
@@ -1333,6 +1356,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.items[0].files[0].md5, None);
+        let cloud = vec![item("t", vec![fp("a", 1, Some(A))])];
+        assert!(matches!(
+            &plan(&[id("t")], &cloud, Some(&m)).decisions[0].verdict,
+            Err(Refusal::ManifestMismatch(w)) if w.contains("no valid MD5")
+        ));
         assert!(Manifest::parse("not json")
             .unwrap_err()
             .starts_with("bad manifest"));

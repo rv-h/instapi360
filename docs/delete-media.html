@@ -168,7 +168,7 @@
    "md5": "0123456789abcdef0123456789abcdef",
    "nas_path": "/volume1/07_Camera_Imports/.../VID_..._00_014.insv",
    "verified": true}]}]}</pre>
-<p><b>NAS manifest version 2</b> (SHA-256, owner-approved 2026-12-17), for items the cloud gives no MD5 for: only for files downloaded from that cloud item. Each file gives <code>sha256_downloaded</code> and <code>sha256_nas</code>, which must be valid and equal; the item says <code>"source": "cloud_download"</code>; every cloud file is listed once with the cloud's exact name and size, nothing extra; an MD5 given on both sides must agree. Weaker than version 1: the cloud never confirms the hash, so the link to the cloud item is each file's name and exact size. A cloud sibling without MD5s still never counts.</p>
+<p><b>NAS manifest version 2</b> (SHA-256, owner-approved 2026-12-17), for items the cloud gives no MD5 for: only for files downloaded from that cloud item. Each file gives <code>sha256_downloaded</code> and <code>sha256_nas</code>, which must be valid and equal; the item says <code>"source": "cloud_download"</code>; every cloud file is listed once with the cloud's exact name and size, nothing extra; every file the cloud gives an MD5 for must carry that same MD5 in the manifest. Weaker than version 1: the cloud never confirms the hash, so the link to the cloud item is each file's name and exact size. A cloud sibling without MD5s still never counts.</p>
 <pre>{"version": 2, "items": [{"media_id": "abc123", "source": "cloud_download", "files": [
   {"file_name": "VID_..._00_014.insv", "size": 123456,
    "sha256_downloaded": "…64 hex…", "sha256_nas": "…64 hex…",
