@@ -5,6 +5,7 @@
 //! the session renews itself headlessly via `/account/v2/refreshToken` — no
 //! repeated login. Credential `login` is blocked by reCAPTCHA and is a stub.
 
+mod delete_cmd;
 #[cfg(feature = "login")]
 mod login;
 mod store;
@@ -103,6 +104,43 @@ enum Command {
         #[arg(long)]
         resume: bool,
     },
+    /// Move duplicate media to the cloud recycle bin, with guards.
+    ///
+    /// A dry run unless `--yes-delete` is given. Takes 1 to 5 explicit media
+    /// ids (never `all` or a pattern). Each id needs evidence that a copy
+    /// survives: an identical item (same file names, sizes and MD5s) that stays
+    /// in the cloud, or a `--manifest` entry proving a verified NAS copy. If any
+    /// id is refused, nothing is deleted. Never empties the recycle bin; undo
+    /// with `restore`. Every step is appended to the audit log.
+    Delete {
+        /// Explicit media ids (1 to 5).
+        #[arg(required = true, num_args = 1..)]
+        media_ids: Vec<String>,
+        /// Actually move the items to the recycle bin (otherwise a dry run).
+        #[arg(long)]
+        yes_delete: bool,
+        /// NAS import manifest (JSON, version 1) proving verified NAS copies.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Per-run cap, 1 to 5.
+        #[arg(long, default_value_t = 5)]
+        max: usize,
+        /// Audit log (JSON lines, appended). Default: the config directory's
+        /// `delete-audit.jsonl`.
+        #[arg(long)]
+        audit_log: Option<PathBuf>,
+    },
+    /// Move media back out of the cloud recycle bin (undo `delete`).
+    Restore {
+        /// Explicit media ids (1 to 5).
+        #[arg(required = true, num_args = 1..)]
+        media_ids: Vec<String>,
+        /// Audit log (JSON lines, appended).
+        #[arg(long)]
+        audit_log: Option<PathBuf>,
+    },
+    /// List the cloud recycle bin (`id<TAB>size<TAB>name`).
+    RecycleBin,
     /// Download a media item (or `all`) to a directory.
     Download {
         /// A `mediaId`, or the literal `all`.
@@ -169,8 +207,9 @@ fn now_unix() -> i64 {
 
 /// A human note like " (expires in 29 days)" from a unix-seconds expiry.
 fn expiry_note(exp: i64) -> String {
-    let days = (exp - now_unix()) / 86_400;
-    if days < 0 {
+    let left = exp - now_unix();
+    let days = left / 86_400;
+    if left <= 0 {
         " (expired)".to_string()
     } else {
         format!(" (expires in {days} days)")
@@ -308,9 +347,93 @@ async fn main() -> Result<()> {
                 .await
                 .context("resolving parts")?;
             for p in parts {
-                let name: String = p.file_name.chars().map(|c| if c.is_control() { '_' } else { c }).collect();
-                println!("{}\t{}\t{}", name, p.size, p.md5.unwrap_or_else(|| "-".into()));
+                let name: String = p
+                    .file_name
+                    .chars()
+                    .map(|c| if c.is_control() { '_' } else { c })
+                    .collect();
+                println!(
+                    "{}\t{}\t{}",
+                    name,
+                    p.size,
+                    p.md5.unwrap_or_else(|| "-".into())
+                );
             }
+        }
+
+        Command::Delete {
+            media_ids,
+            yes_delete,
+            manifest,
+            max,
+            audit_log,
+        } => {
+            let (manifest, manifest_source) = match manifest {
+                Some(p) => {
+                    let text = std::fs::read_to_string(p)
+                        .with_context(|| format!("reading manifest {}", p.display()))?;
+                    use sha2::Digest;
+                    let sha = hex::encode(sha2::Sha256::digest(text.as_bytes()));
+                    let m = instapi360_cloud::delete_guard::Manifest::parse(&text)
+                        .map_err(|e| anyhow!(e))?;
+                    (Some(m), Some(format!("{} sha256 {sha}", p.display())))
+                }
+                None => (None, None),
+            };
+            let args = delete_cmd::DeleteArgs {
+                ids: media_ids.clone(),
+                max: *max,
+                manifest,
+                manifest_source,
+                yes_delete: *yes_delete,
+            };
+            // Check the ids before touching the network or the token.
+            instapi360_cloud::delete_guard::validate_ids(&args.ids, args.max)
+                .map_err(|e| anyhow!("{e}"))?;
+            let _lock = delete_cmd::RunLock::acquire(&dir.join("delete.lock"))?;
+            let session = ensure_fresh(&client, &store).await?;
+            let mut log = open_audit(audit_log.as_deref(), &dir)?;
+            let mut out = std::io::stdout();
+            delete_cmd::run_delete(
+                &client,
+                &session,
+                &args,
+                delete_cmd::Sinks {
+                    out: &mut out,
+                    audit: &mut log,
+                },
+            )
+            .await?;
+        }
+
+        Command::Restore {
+            media_ids,
+            audit_log,
+        } => {
+            instapi360_cloud::delete_guard::validate_ids(
+                media_ids,
+                instapi360_cloud::delete_guard::MAX_PER_RUN,
+            )
+            .map_err(|e| anyhow!("{e}"))?;
+            let _lock = delete_cmd::RunLock::acquire(&dir.join("delete.lock"))?;
+            let session = ensure_fresh(&client, &store).await?;
+            let mut log = open_audit(audit_log.as_deref(), &dir)?;
+            let mut out = std::io::stdout();
+            delete_cmd::run_restore(
+                &client,
+                &session,
+                media_ids,
+                delete_cmd::Sinks {
+                    out: &mut out,
+                    audit: &mut log,
+                },
+            )
+            .await?;
+        }
+
+        Command::RecycleBin => {
+            let session = ensure_fresh(&client, &store).await?;
+            delete_cmd::run_recycle_bin(&client, &session, &mut std::io::stdout()).await?;
         }
 
         Command::DownloadUrl { url, out, resume } => {
@@ -473,6 +596,21 @@ async fn download_one(
     Ok(())
 }
 
+/// Open the append-only audit log (created if missing).
+fn open_audit(path: Option<&std::path::Path>, dir: &std::path::Path) -> Result<std::fs::File> {
+    let p = path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.join("delete-audit.jsonl"));
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&p)
+        .with_context(|| format!("opening audit log {}", p.display()))
+}
+
 fn human_size(bytes: u64) -> String {
     const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut b = bytes as f64;
@@ -498,4 +636,94 @@ fn sanitize(name: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn human_sizes() {
+        assert_eq!(human_size(0), "0 B");
+        assert_eq!(human_size(1023), "1023 B");
+        assert_eq!(human_size(1024), "1.0 KB");
+        assert_eq!(human_size(1536 * 1024), "1.5 MB");
+        assert_eq!(human_size(u64::MAX), "16777216.0 TB");
+    }
+
+    #[test]
+    fn sanitize_blocks_paths_and_controls() {
+        assert_eq!(sanitize("VID_1_00-2.insv"), "VID_1_00-2.insv");
+        assert_eq!(sanitize("../../etc/passwd"), ".._.._etc_passwd");
+        assert_eq!(sanitize("a\\b c\nd"), "a_b_c_d");
+        assert!(!sanitize("x/y").contains('/'));
+    }
+
+    #[test]
+    fn expiry_notes() {
+        let now = now_unix();
+        // Expired minutes ago used to read "expires in 0 days".
+        assert_eq!(expiry_note(now - 10), " (expired)");
+        assert_eq!(expiry_note(now + 3600), " (expires in 0 days)");
+        assert_eq!(expiry_note(now - 86_400 * 2), " (expired)");
+        assert_eq!(expiry_note(now + 86_400 * 3 + 60), " (expires in 3 days)");
+    }
+
+    #[test]
+    fn region_args_map() {
+        assert_eq!(Region::from(RegionArg::Us), Region::Us);
+        assert_eq!(Region::from(RegionArg::Global), Region::Global);
+        assert_eq!(Region::from(RegionArg::Cn), Region::Cn);
+        assert_eq!(Region::from(RegionArg::Test), Region::Test);
+    }
+
+    #[test]
+    fn cli_parses_delete_and_refuses_bad_input_early() {
+        let cli =
+            Cli::try_parse_from(["instapi360", "--region", "us", "delete", "a", "b"]).unwrap();
+        match cli.cmd {
+            Command::Delete {
+                media_ids,
+                yes_delete,
+                max,
+                manifest,
+                ..
+            } => {
+                assert_eq!(media_ids, vec!["a", "b"]);
+                assert!(!yes_delete, "dry run is the default");
+                assert_eq!(max, 5);
+                assert!(manifest.is_none());
+            }
+            _ => panic!("not delete"),
+        }
+        assert!(
+            Cli::try_parse_from(["instapi360", "delete"]).is_err(),
+            "ids are required"
+        );
+        assert!(Cli::try_parse_from(["instapi360", "restore"]).is_err());
+        assert!(Cli::try_parse_from(["instapi360", "recycle-bin"]).is_ok());
+    }
+
+    #[test]
+    fn audit_log_opens_for_append() {
+        let dir = std::env::temp_dir().join(format!("instapi360-audit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        use std::io::Write;
+        writeln!(open_audit(None, &dir).unwrap(), "one").unwrap();
+        writeln!(open_audit(None, &dir).unwrap(), "two").unwrap();
+        let text = std::fs::read_to_string(dir.join("delete-audit.jsonl")).unwrap();
+        assert_eq!(text, "one\ntwo\n");
+        let custom = dir.join("x").join("log.jsonl");
+        open_audit(Some(&custom), &dir).unwrap();
+        assert!(custom.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_config_uses_region_and_code() {
+        let cli = Cli::try_parse_from(["instapi360", "--region", "us", "recycle-bin"]).unwrap();
+        let cfg = build_config(&cli, "EC".into());
+        assert_eq!(cfg.region, Region::Us);
+        assert_eq!(cfg.equipment_code, "EC");
+    }
 }

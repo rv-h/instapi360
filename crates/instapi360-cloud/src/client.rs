@@ -61,6 +61,16 @@ impl Client {
         })
     }
 
+    /// A client whose API hosts are replaced, for tests against a local fake
+    /// server. Not part of the supported API.
+    #[doc(hidden)]
+    pub fn with_hosts(cfg: ClientConfig, base: &str, cloud_base: &str) -> Result<Self> {
+        let mut c = Client::new(cfg)?;
+        c.base = base.trim_end_matches('/').to_string();
+        c.cloud_base = cloud_base.trim_end_matches('/').to_string();
+        Ok(c)
+    }
+
     /// Access the underlying reqwest client (used by the download path for the
     /// OSS GET, which is *not* an API-signed request).
     pub fn http(&self) -> &reqwest::Client {
@@ -123,6 +133,30 @@ impl Client {
         query: &[(&str, String)],
         body: Option<Value>,
     ) -> Result<T> {
+        let data: Option<T> = self
+            .request_envelope(method, url, session, query, body, false)
+            .await?;
+        data.ok_or_else(|| Error::Api {
+            code: 0,
+            message: "empty data".into(),
+        })
+    }
+
+    /// Send a JSON API request; succeed on a success envelope, with or without
+    /// a `data` payload (mutating endpoints may return none).
+    ///
+    /// `strict` (used by mutating calls) also requires a 2xx status and an
+    /// explicit `code: 0`, so an unrelated JSON error body (`{}`,
+    /// `{"status":500}`) is never read as success.
+    async fn request_envelope<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: &str,
+        session: Option<&Session>,
+        query: &[(&str, String)],
+        body: Option<Value>,
+        strict: bool,
+    ) -> Result<Option<T>> {
         let headers = self.build_headers(session)?;
         let mut req = self.http.request(method, url).headers(headers);
         if !query.is_empty() {
@@ -143,24 +177,32 @@ impl Client {
             code: status.as_u16() as i64,
             message: format!(
                 "bad response from {url} (http {status}): {e}; body: {}",
-                text.chars().take(200).collect::<String>()
+                redact_urls(&text.chars().take(200).collect::<String>())
             ),
         })?;
+
+        if strict && (!status.is_success() || env.code != Some(0)) {
+            return Err(Error::Api {
+                code: env.code.unwrap_or(status.as_u16() as i64),
+                message: format!(
+                    "no explicit success from {url} (http {status}, code {:?}): {}",
+                    env.code,
+                    redact_urls(&env.message.unwrap_or_default())
+                ),
+            });
+        }
 
         if !env.is_ok() {
             let code = env.code.unwrap_or(-1);
             // The API uses a dedicated code for token expiry; treat as auth.
-            let msg = env.message.unwrap_or_default();
+            let msg = redact_urls(&env.message.unwrap_or_default());
             if code == 401 || msg.to_lowercase().contains("token") {
                 return Err(Error::Auth(format!("api code {code}: {msg}")));
             }
             return Err(Error::Api { code, message: msg });
         }
 
-        env.data.ok_or_else(|| Error::Api {
-            code: 0,
-            message: "empty data".into(),
-        })
+        Ok(env.data)
     }
 
     // ----- account -----
@@ -258,6 +300,111 @@ impl Client {
             });
         }
         Ok(parts)
+    }
+
+    // ----- recycle bin (soft delete) -----
+    //
+    // Endpoint source (read, not probed): Insta360 Studio's binary pairs
+    // `/cloud/service/media/edit/one` (field `mediaId`) and `.../edit/multi`
+    // (field `mediaIds`) with an `action` whose values are `to_recycle`,
+    // `recover` and `delete`, and lists the recycle bin with
+    // `/cloud/service/media/view/deleteList?pageNumber&pageSize&tag=recycle`.
+    // This crate sends only `to_recycle` and `recover`; the permanent `delete`
+    // action has no representation here (see [`EditAction`]). The body shape is
+    // inferred from those strings; see docs/delete-media.md, "Limitations".
+
+    /// Move one item to the cloud recycle bin
+    /// (`POST service-*/cloud/service/media/edit/one`, `action: to_recycle`).
+    ///
+    /// Callers must only reach this through the checks in
+    /// [`crate::delete_guard`]; the CLI's `delete` command does.
+    pub async fn recycle_media(&self, session: &Session, id: &MediaId) -> Result<()> {
+        self.edit_one(session, id, EditAction::ToRecycle).await
+    }
+
+    /// Restore one item from the recycle bin
+    /// (`POST service-*/cloud/service/media/edit/one`, `action: recover`).
+    pub async fn recover_media(&self, session: &Session, id: &MediaId) -> Result<()> {
+        self.edit_one(session, id, EditAction::Recover).await
+    }
+
+    async fn edit_one(&self, session: &Session, id: &MediaId, action: EditAction) -> Result<()> {
+        let url = format!("{}/cloud/service/media/edit/one", self.cloud_base);
+        let body = serde_json::json!({ "mediaId": id.0, "action": action.wire() });
+        let _: Option<Value> = self
+            .request_envelope(Method::POST, &url, Some(session), &[], Some(body), true)
+            .await?;
+        Ok(())
+    }
+
+    /// List the recycle bin, one page
+    /// (`GET service-*/cloud/service/media/view/deleteList?pageNumber&pageSize&tag=recycle&lastUpdatePosition=0`).
+    pub async fn list_recycle_bin(
+        &self,
+        session: &Session,
+        cursor: PageCursor,
+    ) -> Result<MediaPage> {
+        let url = format!("{}/cloud/service/media/view/deleteList", self.cloud_base);
+        let q = [
+            ("pageNumber", cursor.page.to_string()),
+            ("pageSize", cursor.count.to_string()),
+            ("tag", "recycle".to_string()),
+            // Required by the server ("Required Long parameter
+            // 'lastUpdatePosition' is not present"); 0 = from the start, as
+            // in `media/view/searchList?lastUpdatePosition=0`.
+            ("lastUpdatePosition", "0".to_string()),
+        ];
+        let raw: Value = self
+            .request(Method::GET, &url, Some(session), &q, None)
+            .await?;
+        parse_bin_page(&raw, &cursor)
+    }
+}
+
+/// The `action` values this client may send to `media/edit/*`. The server also
+/// knows a permanent `delete`; it is deliberately not representable here, so no
+/// code path in this crate can empty the recycle bin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditAction {
+    /// Soft delete: move to the recycle bin (restorable).
+    ToRecycle,
+    /// Undo a soft delete.
+    Recover,
+}
+
+impl EditAction {
+    /// The wire value of the `action` field.
+    pub fn wire(self) -> &'static str {
+        match self {
+            EditAction::ToRecycle => "to_recycle",
+            EditAction::Recover => "recover",
+        }
+    }
+}
+
+/// Replace every `http://` or `https://` URL in `s` with `<url>`, so signed
+/// query strings never reach logs or terminals.
+pub fn redact_urls(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    loop {
+        let at = [rest.find("https://"), rest.find("http://")]
+            .into_iter()
+            .flatten()
+            .min();
+        let Some(i) = at else {
+            out.push_str(rest);
+            return out;
+        };
+        out.push_str(&rest[..i]);
+        out.push_str("<url>");
+        let tail = &rest[i..];
+        let end = tail
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ',' | ')' | ']' | '}')
+            })
+            .unwrap_or(tail.len());
+        rest = &tail[end..];
     }
 }
 
@@ -359,14 +506,18 @@ fn parse_file_parts(v: &Value) -> Vec<FilePart> {
             .iter()
             .filter_map(|it| {
                 let url = as_str(it, &["download_url", "downloadUrl", "url", "downloadPath"])?;
-                let name = as_str(it, &["fileName", "file_name", "name"])
-                    .unwrap_or_else(|| {
-                        // Never derive a name from the query string: it carries the signature.
-                        let path = url.split(['?', '#']).next().unwrap_or("");
-                        path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("part").to_string()
-                    });
+                let name = as_str(it, &["fileName", "file_name", "name"]).unwrap_or_else(|| {
+                    // Never derive a name from the query string: it carries the signature.
+                    let path = url.split(['?', '#']).next().unwrap_or("");
+                    path.rsplit('/')
+                        .next()
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or("part")
+                        .to_string()
+                });
                 let size = as_u64(it, &["fileSize", "size", "mediaSize"]).unwrap_or(0);
-                let md5 = as_str(it, &["md5", "fileMd5", "coverMd5"]);
+                // File hashes only: `coverMd5` is the thumbnail's hash.
+                let md5 = as_str(it, &["md5", "fileMd5"]);
                 Some(FilePart {
                     file_name: name,
                     size,
@@ -379,10 +530,17 @@ fn parse_file_parts(v: &Value) -> Vec<FilePart> {
 
     // Single-file shape: a bare download_url on the object itself.
     if let Some(url) = as_str(v, &["download_url", "downloadUrl", "url", "downloadPath"]) {
-        let name = as_str(v, &["mediaName", "fileName", "name"])
-            .unwrap_or_else(|| url.rsplit('/').next().unwrap_or("media").to_string());
+        let name = as_str(v, &["mediaName", "fileName", "name"]).unwrap_or_else(|| {
+            // Never derive a name from the query string: it carries the signature.
+            let path = url.split(['?', '#']).next().unwrap_or("");
+            path.rsplit('/')
+                .next()
+                .filter(|n| !n.is_empty())
+                .unwrap_or("media")
+                .to_string()
+        });
         let size = as_u64(v, &["downOriginalSize", "fileSize", "mediaSize"]).unwrap_or(0);
-        let md5 = as_str(v, &["md5", "coverMd5"]);
+        let md5 = as_str(v, &["md5", "fileMd5"]);
         return vec![FilePart {
             file_name: name,
             size,
@@ -468,9 +626,79 @@ fn parse_media_page(v: &Value, cursor: &PageCursor) -> Result<MediaPage> {
     Ok(MediaPage { items, total, next })
 }
 
+/// Strict variant of [`parse_media_page`] for the recycle bin. The guard
+/// relies on the bin listing to decide whether a kept copy is in the bin, so a
+/// response we cannot read must fail rather than look like an empty bin: no
+/// known array (and not an array itself) is an error, and so is any entry
+/// without an id.
+fn parse_bin_page(v: &Value, cursor: &PageCursor) -> Result<MediaPage> {
+    let arr = ["list", "mediaVos", "mediaInfos", "medias", "items"]
+        .iter()
+        .find_map(|k| v.get(k).and_then(|x| x.as_array()))
+        .or_else(|| v.as_array());
+    let Some(arr) = arr else {
+        return Err(Error::Api {
+            code: -1,
+            message: "recycle bin response has no media list; refusing to read it as empty".into(),
+        });
+    };
+    if let Some(i) = arr.iter().position(|e| parse_media(e).is_none()) {
+        return Err(Error::Api {
+            code: -1,
+            message: format!("recycle bin entry {i} has no media id; refusing a partial listing"),
+        });
+    }
+    // Same key order as `parse_media_page`, and every entry parses, so it
+    // reads exactly the array checked above with nothing dropped.
+    parse_media_page(v, cursor)
+}
+
 #[cfg(test)]
 mod part_tests {
     use super::*;
+
+    #[test]
+    fn bin_page_is_strict() {
+        let c = PageCursor::first(50);
+        assert!(parse_bin_page(&serde_json::json!({}), &c).is_err());
+        assert!(parse_bin_page(&serde_json::json!({"list": "x"}), &c).is_err());
+        assert!(parse_bin_page(
+            &serde_json::json!({"list":[{"mediaId":"1"},{"name":"no id"}]}),
+            &c
+        )
+        .is_err());
+        let p = parse_bin_page(&serde_json::json!({"list":[]}), &c).unwrap();
+        assert!(p.items.is_empty() && p.next.is_none());
+        let p = parse_bin_page(&serde_json::json!([{"mediaId":"7"}]), &c).unwrap();
+        assert_eq!(p.items[0].id.to_string(), "7");
+    }
+
+    #[test]
+    fn cover_md5_is_not_a_file_md5() {
+        let v = serde_json::json!({"paths":[{"url":"https://x/a/VID_1.insv","name":"VID_1.insv","size":5,"coverMd5":"0123456789abcdef0123456789abcdef"}]});
+        assert_eq!(parse_file_parts(&v)[0].md5, None);
+        let v = serde_json::json!({"downloadUrl":"https://x/a/VID_1.insv","fileSize":5,"coverMd5":"0123456789abcdef0123456789abcdef"});
+        assert_eq!(parse_file_parts(&v)[0].md5, None);
+        let v = serde_json::json!({"paths":[{"url":"https://x/a/VID_1.insv","size":5,"fileMd5":"0123456789abcdef0123456789abcdef"}]});
+        assert!(parse_file_parts(&v)[0].md5.is_some());
+    }
+
+    #[test]
+    fn single_file_fallback_name_excludes_signed_query() {
+        let v = serde_json::json!({"downloadUrl":"https://x.example/a/VID_2.insv?Expires=1&Signature=SECRET","fileSize":5});
+        let parts = parse_file_parts(&v);
+        assert_eq!(parts[0].file_name, "VID_2.insv");
+        let v = serde_json::json!({"downloadUrl":"https://x.example/?Signature=SECRET"});
+        assert_eq!(parse_file_parts(&v)[0].file_name, "media");
+    }
+
+    #[test]
+    fn redact_urls_removes_every_url() {
+        let s = redact_urls("a https://x/y?Signature=S b \"http://z?k=v\" c");
+        assert_eq!(s, "a <url> b \"<url>\" c");
+        assert!(!s.contains("Signature"));
+        assert_eq!(redact_urls("no urls"), "no urls");
+    }
 
     #[test]
     fn fallback_name_excludes_signed_query() {
