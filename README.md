@@ -10,6 +10,10 @@ session, list your uploads, and download the **original** camera files
 > to Insta360 or Arashivision. "Insta360", "Ace Pro", "X5" and related names are
 > trademarks of their respective owners and are used here only nominatively to
 > describe interoperability.
+
+> **Maintained fork.** This fork of [sunsided/instapi360](https://github.com/sunsided/instapi360) is kept by
+> rv-h. It adds a `us` region (`--region us`: account API on `openapi-g`, media service on `service-va`) and a
+> read-only `parts` command (file names, sizes and md5 of one media item, without downloading). All requests stay GET.
 >
 > **Personal use only.** Intended solely for accessing **your own account** and
 > **your own footage** that you have the right to access. You are responsible
@@ -122,7 +126,7 @@ can be embedded in other apps — desktop or mobile — not just this CLI.
 - Media metadata (camera, timestamps, gyro/immersion data) surfaced in `list`.
 
 ## License
-Licensed under either of MIT or Apache-2.0 at your option.
+Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.
 
 ## Naming
 `instapi360` is a working name and may change; it is not an official product name.
