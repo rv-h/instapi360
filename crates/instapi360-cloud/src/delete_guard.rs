@@ -129,9 +129,20 @@ impl Fingerprint {
     }
 }
 
-/// A valid MD5 is 32 hex digits; anything else counts as missing.
+/// A valid MD5 is 32 hex digits, or standard base64 of 16 bytes (the cloud
+/// reports file MD5s in base64, e.g. `x1A9MwvA8WiWA3wxqybLgQ==`); both are
+/// normalised to lower-case hex. Anything else counts as missing.
 fn normalise_md5(s: Option<&str>) -> Option<String> {
-    normalise_hex(s, 32)
+    use base64::Engine as _;
+    if let Some(h) = normalise_hex(s, 32) {
+        return Some(h);
+    }
+    let t = s?.trim();
+    if t.len() != 24 {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(t).ok()?;
+    (bytes.len() == 16).then(|| bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// A valid SHA-256 is 64 hex digits; anything else counts as missing.
@@ -1342,6 +1353,61 @@ mod tests {
                 .verdict
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn md5_accepts_hex_and_base64() {
+        // The cloud's base64 form and its hex form are the same MD5.
+        let hex = "c7503d330bc0f16896037c31ab26cb81";
+        assert_eq!(
+            normalise_md5(Some("x1A9MwvA8WiWA3wxqybLgQ==")).as_deref(),
+            Some(hex)
+        );
+        assert_eq!(
+            normalise_md5(Some(" C7503D330BC0F16896037C31AB26CB81 ")).as_deref(),
+            Some(hex)
+        );
+        for bad in [
+            "",
+            "x1A9MwvA8WiWA3wxqybLgQ",
+            "x1A9MwvA8WiWA3wxqybLg!==",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "zz",
+        ] {
+            assert_eq!(normalise_md5(Some(bad)), None, "{bad}");
+        }
+        assert_eq!(normalise_md5(None), None);
+        // A cloud base64 MD5 is then checked against a hex manifest MD5.
+        let part = |n: &str, size: u64, md5: Option<&str>| FilePart {
+            file_name: n.into(),
+            size,
+            url: String::new(),
+            md5: md5.map(str::to_string),
+        };
+        let cloud = vec![CloudItem::from_parts(
+            id("t"),
+            "t",
+            &[
+                part("a.insv", 10, Some("x1A9MwvA8WiWA3wxqybLgQ==")),
+                part("b.insv", 20, None),
+            ],
+        )];
+        assert_eq!(cloud[0].files[0].md5.as_deref(), Some(hex));
+        let file = |m| {
+            [
+                ("a.insv", 10, Some(S1), Some(S1), m),
+                ("b.insv", 20, Some(S2), Some(S2), None),
+            ]
+        };
+        let ok = v2("t", Some(V2_SOURCE), &file(Some(hex)));
+        assert!(plan(&[id("t")], &cloud, Some(&ok)).decisions[0]
+            .verdict
+            .is_ok());
+        let wrong = v2("t", Some(V2_SOURCE), &file(Some(A)));
+        assert!(matches!(
+            &plan(&[id("t")], &cloud, Some(&wrong)).decisions[0].verdict,
+            Err(Refusal::ManifestMismatch(w)) if w.contains("MD5 differs")
+        ));
     }
 
     #[test]

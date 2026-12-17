@@ -119,6 +119,9 @@ NAS import after it hashed the NAS files; this command does not read the NAS.
      "verified": true}]}]}
 ```
 
+The cloud reports file MD5s in base64 (`x1A9MwvA8WiWA3wxqybLgQ==`); the
+guard decodes them to hex, so both forms compare equal.
+
 **NAS manifest version 2 (SHA-256, owner-approved 2026-12-17).** For items the
 cloud reports no MD5 for (most older X5 items). Only for files downloaded from
 that cloud item: each file gives `sha256_downloaded` (the bytes the cloud
@@ -232,7 +235,7 @@ warning goes to stderr.
 
 | Piece | File | Tests |
 |---|---|---|
-| Rules (pure, no I/O) | `crates/instapi360-cloud/src/delete_guard.rs` | 29 unit tests: ids, sibling and last-copy rules, size 0 and listing mismatch, manifest rules (version 1 and 2), re-check |
+| Rules (pure, no I/O) | `crates/instapi360-cloud/src/delete_guard.rs` | 30 unit tests: ids, sibling and last-copy rules, size 0 and listing mismatch, manifest rules (version 1 and 2), MD5 in hex or base64, re-check |
 | Endpoints | `crates/instapi360-cloud/src/client.rs` (`recycle_media`, `recover_media`, `list_recycle_bin`, `EditAction`, `redact_urls`) | 5 unit tests (`coverMd5` ignored, no signed query in a file name, URL redaction, strict bin parsing); 10 tests in `tests/recycle_http.rs` (plus 16 read and download tests in `tests/api_http.rs`): exact method, path, body and headers against a local fake server; error envelope, 401, non-JSON, explicit success needed, URLs redacted |
 | Command flow | `crates/instapi360-cli/src/delete_cmd.rs` | 32 tests with an in-memory cloud: dry run calls nothing, real run audits and verifies, refusals call nothing, API failure, silent no-op, kept copy changing mid-run, kept copy in the bin behind a lagging listing, kept copy recycled concurrently (restored at once), incomplete bin turns off cloud-copy evidence, manifest run with an unprovable bin, dropped file, manifest evidence (version 1 and 2), audit write failures, restore checked, run lock |
 
