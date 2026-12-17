@@ -53,10 +53,14 @@ output says which ids, if any, were already moved to the bin.
 2. **Gather fresh cloud data.** Take the run lock (`delete.lock` in the
    config directory; a second run on the same machine is refused). List every
    cloud item and the recycle bin; anything in the bin is never live, even if
-   a lagging listing still shows it, and an incomplete bin listing stops the
-   run (it could hide a kept copy). A listing counts as complete when every
+   a lagging listing still shows it. A listing counts as complete when every
    page reports a total and the items reach it, or when no page reports a
-   total and the last page is short (an empty bin counts). Pick the targets and every item that
+   total and the listing is empty (a non-empty page without a total could be
+   cut short by a server page cap). A bin response with no media list, or an
+   entry without an id, is an error, never an empty bin. If the bin listing
+   is incomplete, cloud-copy evidence is switched off for the run (a kept copy
+   could be hiding in the bin): only NAS-manifest evidence can pass, and the
+   run prints a note and audits `bin_incomplete`. Pick the targets and every item that
    shares a target's name or one of its file names, and resolve the files of
    each (name, size, file MD5). The resolved file names must equal the
    listing's file names for that item, otherwise the item can neither be
@@ -174,7 +178,10 @@ no such variant), so nothing here can empty the bin.
 - **Not atomic across ids.** Ids are done one at a time and the run stops at
   the first failure; the output and the audit log say which were done.
 - **Verification relies on listings.** Items in the bin are excluded even when
-  a lagging listing shows them, and an incomplete listing stops the run. A
+  a lagging listing shows them. The server does not always report a bin
+  total, so a non-empty bin is usually unprovable as complete: once anything
+  is in the bin, only NAS-manifest evidence works until the bin is emptied in
+  the Insta360 app. A
   listing that lags the other way (still showing a just-recycled item) also
   stops the run, after the item is in the bin.
 - **One run per machine.** The lock does not stop runs on two machines at
@@ -202,8 +209,8 @@ warning goes to stderr.
 | Piece | File | Tests |
 |---|---|---|
 | Rules (pure, no I/O) | `crates/instapi360-cloud/src/delete_guard.rs` | 26 unit tests: ids, sibling and last-copy rules, size 0 and listing mismatch, manifest rules, re-check |
-| Endpoints | `crates/instapi360-cloud/src/client.rs` (`recycle_media`, `recover_media`, `list_recycle_bin`, `EditAction`, `redact_urls`) | 3 unit tests (`coverMd5` ignored, no signed query in a file name, URL redaction); 10 tests in `tests/recycle_http.rs` (plus 16 read and download tests in `tests/api_http.rs`): exact method, path, body and headers against a local fake server; error envelope, 401, non-JSON, explicit success needed, URLs redacted |
-| Command flow | `crates/instapi360-cli/src/delete_cmd.rs` | 30 tests with an in-memory cloud: dry run calls nothing, real run audits and verifies, refusals call nothing, API failure, silent no-op, kept copy changing mid-run, kept copy in the bin behind a lagging listing, kept copy recycled concurrently (restored at once), incomplete listing, dropped file, manifest evidence, audit write failures, restore checked, run lock |
+| Endpoints | `crates/instapi360-cloud/src/client.rs` (`recycle_media`, `recover_media`, `list_recycle_bin`, `EditAction`, `redact_urls`) | 5 unit tests (`coverMd5` ignored, no signed query in a file name, URL redaction, strict bin parsing); 10 tests in `tests/recycle_http.rs` (plus 16 read and download tests in `tests/api_http.rs`): exact method, path, body and headers against a local fake server; error envelope, 401, non-JSON, explicit success needed, URLs redacted |
+| Command flow | `crates/instapi360-cli/src/delete_cmd.rs` | 31 tests with an in-memory cloud: dry run calls nothing, real run audits and verifies, refusals call nothing, API failure, silent no-op, kept copy changing mid-run, kept copy in the bin behind a lagging listing, kept copy recycled concurrently (restored at once), incomplete bin turns off cloud-copy evidence, manifest run with an unprovable bin, dropped file, manifest evidence, audit write failures, restore checked, run lock |
 
 ## Using it from the ingest drain
 

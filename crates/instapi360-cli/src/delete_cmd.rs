@@ -104,9 +104,10 @@ const MAX_PAGES: u32 = 1000;
 
 /// A whole listing, and whether it is known complete: either the API's
 /// `total` was reported on every page and the items received reach it, or no
-/// page reported a total and the last page was short (fewer items than asked
-/// for), which is the end-of-list signal; an empty first page counts.
-/// A mix of pages with and without a total is never complete.
+/// page reported a total and the listing is empty (the live recycle bin
+/// answers an empty bin without a total). A non-empty listing without a
+/// total, or pages that mix with and without one, are never complete: a
+/// server that caps its page size would make a short page look like the end.
 #[derive(Debug)]
 struct Listing {
     items: Vec<Media>,
@@ -134,7 +135,7 @@ where
             Some(n) => cursor = n,
             None => {
                 let complete = (every_page_total && total.is_some_and(|t| items.len() as u64 >= t))
-                    || (no_page_total && short);
+                    || (no_page_total && short && items.is_empty());
                 return Ok(Listing { items, complete });
             }
         }
@@ -179,32 +180,61 @@ async fn resolve<O: CloudOps>(ops: &O, s: &Session, items: &[&Media]) -> Result<
     Ok(out)
 }
 
-/// The ids in the recycle bin. Fails closed: an incomplete bin listing could
-/// hide a kept copy that is already in the bin.
-async fn bin_ids<O: CloudOps>(ops: &O, s: &Session) -> Result<HashSet<MediaId>> {
+/// What the recycle bin listing showed. `complete` is false when the listing
+/// cannot prove it is whole; then only presence (`ids.contains`) is evidence,
+/// never absence.
+struct Bin {
+    ids: HashSet<MediaId>,
+    complete: bool,
+}
+
+async fn bin_listing<O: CloudOps>(ops: &O, s: &Session) -> Result<Bin> {
     let bin = list_all(|c| ops.recycle_page(s, c))
         .await
         .context("listing the recycle bin")?;
+    Ok(Bin {
+        ids: bin.items.into_iter().map(|m| m.id).collect(),
+        complete: bin.complete,
+    })
+}
+
+/// The ids in the recycle bin, where absence must mean "not in the bin".
+/// Fails closed: an incomplete bin listing could hide a kept copy.
+async fn bin_ids<O: CloudOps>(ops: &O, s: &Session) -> Result<HashSet<MediaId>> {
+    let bin = bin_listing(ops, s).await?;
     if !bin.complete {
-        bail!("the recycle bin listing came back incomplete (no total, or fewer items than its total); stopped");
+        bail!("the recycle bin listing can't be shown complete (it reports no total and is not empty, or has fewer items than its total)");
     }
-    Ok(bin.items.into_iter().map(|m| m.id).collect())
+    Ok(bin.ids)
 }
 
 /// Gather fresh cloud data for `targets` and their possible duplicates. Items
 /// that are in the recycle bin never count, even if a lagging listing still
-/// shows them as live.
-async fn gather<O: CloudOps>(ops: &O, s: &Session, targets: &[MediaId]) -> Result<Vec<CloudItem>> {
+/// shows them as live. When the bin listing is not complete, no other item is
+/// gathered, so a cloud copy can't serve as evidence (it might be in the
+/// bin); only NAS manifest evidence can then approve an id. Returns the items
+/// and whether the bin listing was complete.
+async fn gather<O: CloudOps>(
+    ops: &O,
+    s: &Session,
+    targets: &[MediaId],
+) -> Result<(Vec<CloudItem>, bool)> {
     let listing = list_all(|c| ops.list_page(s, c))
         .await
         .context("listing cloud media")?;
-    let bin = bin_ids(ops, s).await?;
+    let bin = bin_listing(ops, s).await?;
     let live: Vec<Media> = listing
         .items
         .into_iter()
-        .filter(|m| !bin.contains(&m.id))
+        .filter(|m| !bin.ids.contains(&m.id))
         .collect();
-    resolve(ops, s, &candidates(&live, targets)).await
+    let picked: Vec<&Media> = if bin.complete {
+        candidates(&live, targets)
+    } else {
+        let t: HashSet<&MediaId> = targets.iter().collect();
+        live.iter().filter(|m| t.contains(&m.id)).collect()
+    };
+    Ok((resolve(ops, s, &picked).await?, bin.complete))
 }
 
 fn now_utc() -> String {
@@ -290,9 +320,14 @@ pub async fn run_delete<O: CloudOps>(
         })
         .to_string(),
     )?;
-    let cloud = gather(ops, s, &targets).await.inspect_err(|e| {
+    let (cloud, bin_complete) = gather(ops, s, &targets).await.inspect_err(|e| {
         audit_or_warn(log, "gather_failed", None, &format!("{e:#}"));
     })?;
+    if !bin_complete {
+        let note = "the recycle bin listing can't be shown complete, so identical cloud copies don't count as evidence in this run; only a NAS manifest can approve an id";
+        writeln!(out, "NOTE: {note}")?;
+        audit(log, "bin_incomplete", None, note)?;
+    }
     let plan = delete_guard::plan(&targets, &cloud, args.manifest.as_ref());
 
     for d in &plan.decisions {
@@ -315,7 +350,7 @@ pub async fn run_delete<O: CloudOps>(
     for id in &targets {
         // Fresh data right before the call: the plan may be stale.
         let fresh = match gather(ops, s, std::slice::from_ref(id)).await {
-            Ok(f) => f,
+            Ok((f, _)) => f,
             Err(e) => {
                 audit_or_warn(log, "recheck_failed", None, &format!("{id}: {e:#}"));
                 return Err(e.context(format!(
@@ -399,8 +434,9 @@ async fn verify<O: CloudOps>(
             };
         }
     }
-    let bin = bin_ids(ops, s).await?;
-    if !bin.contains(&d.id) {
+    // Presence in the bin is proof even when the bin listing is incomplete.
+    let bin = bin_listing(ops, s).await?;
+    if !bin.ids.contains(&d.id) {
         bail!("{} is not in the recycle bin after the call; stopped", d.id);
     }
     let listing = list_all(|c| ops.list_page(s, c))
@@ -418,11 +454,11 @@ async fn verify<O: CloudOps>(
 /// Call `recover` and check the item is back: out of the bin and listed.
 async fn recover_checked<O: CloudOps>(ops: &O, s: &Session, id: &MediaId) -> Result<()> {
     ops.recover(s, id).await?;
-    let bin = bin_ids(ops, s).await?;
+    let bin = bin_listing(ops, s).await?;
     let listing = list_all(|c| ops.list_page(s, c))
         .await
         .context("listing cloud media")?;
-    if bin.contains(id) || !listing.items.iter().any(|m| &m.id == id) {
+    if bin.ids.contains(id) || !listing.items.iter().any(|m| &m.id == id) {
         bail!("{id} is not back in the cloud listing (or still in the recycle bin) after the call");
     }
     Ok(())
@@ -1063,21 +1099,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn incomplete_bin_listing_fails_closed() {
+    async fn incomplete_bin_listing_disables_cloud_copy_evidence() {
+        // The kept copy might be hidden in an incomplete bin, so it can't
+        // count: the duplicate is refused and nothing is recycled.
         let f = Fake {
             short_bin: true,
             ..Fake::dupes()
         };
         let r = run(&f, args(&["dupe"], true)).await;
-        let e = r.res.as_ref().unwrap_err();
-        assert!(
-            e.chain().any(|c| c
-                .to_string()
-                .contains("recycle bin listing came back incomplete")),
-            "{e:#}"
-        );
+        assert!(r.res.is_err());
         assert!(f.recycles().is_empty());
-        assert!(events(&r).contains(&"gather_failed".to_string()));
+        assert!(
+            r.out
+                .contains("NOTE: the recycle bin listing can't be shown complete"),
+            "{}",
+            r.out
+        );
+        assert!(r.out.contains("REFUSED  dupe"), "{}", r.out);
+        assert!(events(&r).contains(&"bin_incomplete".to_string()));
+    }
+
+    #[tokio::test]
+    async fn manifest_run_works_with_a_non_empty_bin_without_total() {
+        let f = Fake {
+            bin_no_total: true,
+            ..Fake::dupes()
+        };
+        f.move_to_bin(&MediaId("keep".into()));
+        let mut a = args(&["other"], true);
+        a.manifest = Some(
+            Manifest::parse(&format!(
+                r#"{{"version":1,"items":[{{"media_id":"other","files":[{{"file_name":"VID_2_00_001.insv","size":5,"md5":"{A}","nas_path":"/nas/VID_2_00_001.insv","verified":true}}]}}]}}"#
+            ))
+            .unwrap(),
+        );
+        let r = run(&f, a).await;
+        assert_eq!(
+            *r.res.as_ref().unwrap(),
+            vec![MediaId("other".into())],
+            "{}",
+            r.out
+        );
+        assert!(events(&r).contains(&"verified".to_string()));
     }
 
     #[tokio::test]
@@ -1318,9 +1381,10 @@ mod tests {
         };
         // Empty bin without a total: short last page, complete.
         assert!(list_all(one(vec![], None)).await.unwrap().complete);
-        // Short page without a total: complete.
+        // A short but non-empty page without a total is not proof of the end
+        // (the server may cap its page size).
         assert!(
-            list_all(one(vec![media("a")], None))
+            !list_all(one(vec![media("a")], None))
                 .await
                 .unwrap()
                 .complete

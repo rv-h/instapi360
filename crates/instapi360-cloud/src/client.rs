@@ -357,7 +357,7 @@ impl Client {
         let raw: Value = self
             .request(Method::GET, &url, Some(session), &q, None)
             .await?;
-        parse_media_page(&raw, &cursor)
+        parse_bin_page(&raw, &cursor)
     }
 }
 
@@ -626,9 +626,52 @@ fn parse_media_page(v: &Value, cursor: &PageCursor) -> Result<MediaPage> {
     Ok(MediaPage { items, total, next })
 }
 
+/// Strict variant of [`parse_media_page`] for the recycle bin. The guard
+/// relies on the bin listing to decide whether a kept copy is in the bin, so a
+/// response we cannot read must fail rather than look like an empty bin: no
+/// known array (and not an array itself) is an error, and so is any entry
+/// without an id.
+fn parse_bin_page(v: &Value, cursor: &PageCursor) -> Result<MediaPage> {
+    let arr = ["list", "mediaVos", "mediaInfos", "medias", "items"]
+        .iter()
+        .find_map(|k| v.get(k).and_then(|x| x.as_array()))
+        .or_else(|| v.as_array());
+    let Some(arr) = arr else {
+        return Err(Error::Api {
+            code: -1,
+            message: "recycle bin response has no media list; refusing to read it as empty".into(),
+        });
+    };
+    if let Some(i) = arr.iter().position(|e| parse_media(e).is_none()) {
+        return Err(Error::Api {
+            code: -1,
+            message: format!("recycle bin entry {i} has no media id; refusing a partial listing"),
+        });
+    }
+    // Same key order as `parse_media_page`, and every entry parses, so it
+    // reads exactly the array checked above with nothing dropped.
+    parse_media_page(v, cursor)
+}
+
 #[cfg(test)]
 mod part_tests {
     use super::*;
+
+    #[test]
+    fn bin_page_is_strict() {
+        let c = PageCursor::first(50);
+        assert!(parse_bin_page(&serde_json::json!({}), &c).is_err());
+        assert!(parse_bin_page(&serde_json::json!({"list": "x"}), &c).is_err());
+        assert!(parse_bin_page(
+            &serde_json::json!({"list":[{"mediaId":"1"},{"name":"no id"}]}),
+            &c
+        )
+        .is_err());
+        let p = parse_bin_page(&serde_json::json!({"list":[]}), &c).unwrap();
+        assert!(p.items.is_empty() && p.next.is_none());
+        let p = parse_bin_page(&serde_json::json!([{"mediaId":"7"}]), &c).unwrap();
+        assert_eq!(p.items[0].id.to_string(), "7");
+    }
 
     #[test]
     fn cover_md5_is_not_a_file_md5() {
