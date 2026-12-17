@@ -10,6 +10,10 @@ session, list your uploads, and download the **original** camera files
 > to Insta360 or Arashivision. "Insta360", "Ace Pro", "X5" and related names are
 > trademarks of their respective owners and are used here only nominatively to
 > describe interoperability.
+
+> **Maintained fork.** This fork of [sunsided/instapi360](https://github.com/sunsided/instapi360) is kept by
+> rv-h. It adds a `us` region (`--region us`: account API on `openapi-g`, media service on `service-va`) and a
+> read-only `parts` command (file names, sizes and md5 of one media item, without downloading). All requests stay GET.
 >
 > **Personal use only.** Intended solely for accessing **your own account** and
 > **your own footage** that you have the right to access. You are responsible
@@ -50,6 +54,16 @@ instapi360 refresh        # or let commands auto-renew when near expiry
 The `login` command is behind the **`login`** cargo feature, **on by default**.
 It pulls a Chrome-automation dependency; for a lean, token-import-only build:
 `cargo build --no-default-features`.
+
+## Deleting duplicates (guarded)
+`instapi360 delete <mediaId>...` moves proven duplicates to the cloud **recycle
+bin** (never further; undo with `instapi360 restore <mediaId>`). It is a dry run
+unless `--yes-delete` is given, takes 1 to 5 explicit ids, and refuses the whole
+run unless every id has an identical copy that stays in the cloud (same file
+names, sizes and MD5s) or a verified NAS manifest entry. Every step goes to an
+audit log. See [docs/delete-media.md](docs/delete-media.md) (and the
+illustrated [docs/delete-media.html](docs/delete-media.html)) for the rules and
+limitations; the endpoint is unofficial.
 
 ## Signing in
 
@@ -122,7 +136,7 @@ can be embedded in other apps — desktop or mobile — not just this CLI.
 - Media metadata (camera, timestamps, gyro/immersion data) surfaced in `list`.
 
 ## License
-Licensed under either of MIT or Apache-2.0 at your option.
+Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.
 
 ## Naming
 `instapi360` is a working name and may change; it is not an official product name.
