@@ -102,8 +102,11 @@ impl Drop for RunLock {
 const PAGE: u32 = 100;
 const MAX_PAGES: u32 = 1000;
 
-/// A whole listing, and whether it is known complete (the API's `total` was
-/// reported on every page and the items received reach it).
+/// A whole listing, and whether it is known complete: either the API's
+/// `total` was reported on every page and the items received reach it, or no
+/// page reported a total and the last page was short (fewer items than asked
+/// for), which is the end-of-list signal; an empty first page counts.
+/// A mix of pages with and without a total is never complete.
 #[derive(Debug)]
 struct Listing {
     items: Vec<Media>,
@@ -119,15 +122,19 @@ where
     let mut items = Vec::new();
     let mut total = None;
     let mut every_page_total = true;
+    let mut no_page_total = true;
     for _ in 0..MAX_PAGES {
         let page = fetch(cursor.clone()).await?;
         every_page_total &= page.total.is_some();
+        no_page_total &= page.total.is_none();
+        let short = (page.items.len() as u32) < cursor.count;
         total = page.total.or(total);
         items.extend(page.items);
         match page.next {
             Some(n) => cursor = n,
             None => {
-                let complete = every_page_total && total.is_some_and(|t| items.len() as u64 >= t);
+                let complete = (every_page_total && total.is_some_and(|t| items.len() as u64 >= t))
+                    || (no_page_total && short);
                 return Ok(Listing { items, complete });
             }
         }
@@ -525,6 +532,8 @@ mod tests {
         fail_recover: bool,
         /// The bin listing reports a larger total than it returns.
         short_bin: bool,
+        /// The bin listing reports no total at all.
+        bin_no_total: bool,
         /// The bin listing never shows this id (a lagging bin).
         bin_hides: Option<String>,
         /// `list_page` fails from this call number on (1-based).
@@ -698,6 +707,9 @@ mod tests {
                 .cloned()
                 .collect();
             let mut p = page(items);
+            if self.bin_no_total {
+                p.total = None;
+            }
             if self.short_bin {
                 p.total = p.total.map(|t| t + 1);
             }
@@ -1277,6 +1289,89 @@ mod tests {
         f.add("k", "VID_9_00_001.insv", p);
         let r = run(&f, args(&["t"], false)).await;
         assert!(r.out.contains("identical copy k stays"), "{}", r.out);
+    }
+
+    fn media(id: &str) -> Media {
+        Media {
+            id: MediaId(id.into()),
+            name: id.into(),
+            kind: MediaKind::Other,
+            size_original: 0,
+            time_unix: None,
+            camera: None,
+            parts: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn listing_completeness_rules() {
+        let one = |items: Vec<Media>, total: Option<u64>| {
+            let p = MediaPage {
+                items,
+                total,
+                next: None,
+            };
+            move |_c: PageCursor| {
+                let p = p.clone();
+                async move { Ok(p) }
+            }
+        };
+        // Empty bin without a total: short last page, complete.
+        assert!(list_all(one(vec![], None)).await.unwrap().complete);
+        // Short page without a total: complete.
+        assert!(
+            list_all(one(vec![media("a")], None))
+                .await
+                .unwrap()
+                .complete
+        );
+        // Total reached / not reached.
+        assert!(
+            list_all(one(vec![media("a")], Some(1)))
+                .await
+                .unwrap()
+                .complete
+        );
+        assert!(
+            !list_all(one(vec![media("a")], Some(2)))
+                .await
+                .unwrap()
+                .complete
+        );
+        // A full last page without a total is not proof of the end.
+        let full: Vec<Media> = (0..PAGE).map(|i| media(&i.to_string())).collect();
+        assert!(!list_all(one(full, None)).await.unwrap().complete);
+        // Pages that mix with and without a total are never complete.
+        let calls = std::cell::Cell::new(0);
+        let mixed = list_all(|c: PageCursor| {
+            calls.set(calls.get() + 1);
+            let first = calls.get() == 1;
+            async move {
+                Ok(MediaPage {
+                    items: if first {
+                        (0..PAGE).map(|i| media(&i.to_string())).collect()
+                    } else {
+                        vec![]
+                    },
+                    total: if first { Some(1000) } else { None },
+                    next: if first { Some(c.next()) } else { None },
+                })
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!mixed.complete);
+    }
+
+    #[tokio::test]
+    async fn empty_bin_without_total_lets_the_dry_run_through() {
+        let f = Fake {
+            bin_no_total: true,
+            ..Fake::dupes()
+        };
+        let r = run(&f, args(&["dupe"], false)).await;
+        assert!(r.res.is_ok(), "{:?}", r.res);
+        assert!(r.out.contains("WOULD RECYCLE  dupe"));
     }
 
     #[tokio::test]

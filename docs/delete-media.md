@@ -53,8 +53,10 @@ output says which ids, if any, were already moved to the bin.
 2. **Gather fresh cloud data.** Take the run lock (`delete.lock` in the
    config directory; a second run on the same machine is refused). List every
    cloud item and the recycle bin; anything in the bin is never live, even if
-   a lagging listing still shows it, and a bin listing that does not reach its
-   reported total stops the run (it could hide a kept copy). Pick the targets and every item that
+   a lagging listing still shows it, and an incomplete bin listing stops the
+   run (it could hide a kept copy). A listing counts as complete when every
+   page reports a total and the items reach it, or when no page reports a
+   total and the last page is short (an empty bin counts). Pick the targets and every item that
    shares a target's name or one of its file names, and resolve the files of
    each (name, size, file MD5). The resolved file names must equal the
    listing's file names for that item, otherwise the item can neither be
@@ -201,7 +203,7 @@ warning goes to stderr.
 |---|---|---|
 | Rules (pure, no I/O) | `crates/instapi360-cloud/src/delete_guard.rs` | 26 unit tests: ids, sibling and last-copy rules, size 0 and listing mismatch, manifest rules, re-check |
 | Endpoints | `crates/instapi360-cloud/src/client.rs` (`recycle_media`, `recover_media`, `list_recycle_bin`, `EditAction`, `redact_urls`) | 3 unit tests (`coverMd5` ignored, no signed query in a file name, URL redaction); 10 tests in `tests/recycle_http.rs` (plus 16 read and download tests in `tests/api_http.rs`): exact method, path, body and headers against a local fake server; error envelope, 401, non-JSON, explicit success needed, URLs redacted |
-| Command flow | `crates/instapi360-cli/src/delete_cmd.rs` | 28 tests with an in-memory cloud: dry run calls nothing, real run audits and verifies, refusals call nothing, API failure, silent no-op, kept copy changing mid-run, kept copy in the bin behind a lagging listing, kept copy recycled concurrently (restored at once), incomplete listing, dropped file, manifest evidence, audit write failures, restore checked, run lock |
+| Command flow | `crates/instapi360-cli/src/delete_cmd.rs` | 30 tests with an in-memory cloud: dry run calls nothing, real run audits and verifies, refusals call nothing, API failure, silent no-op, kept copy changing mid-run, kept copy in the bin behind a lagging listing, kept copy recycled concurrently (restored at once), incomplete listing, dropped file, manifest evidence, audit write failures, restore checked, run lock |
 
 ## Using it from the ingest drain
 
