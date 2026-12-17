@@ -181,7 +181,8 @@ no such variant), so nothing here can empty the bin.
   a lagging listing shows them. The server does not always report a bin
   total, so a non-empty bin is usually unprovable as complete: once anything
   is in the bin, only NAS-manifest evidence works until the bin is emptied in
-  the Insta360 app. A
+  the Insta360 app. A restore then checks the item is back in the live
+  listing but can't prove it left the bin; its `restored` audit line says so. A
   listing that lags the other way (still showing a just-recycled item) also
   stops the run, after the item is in the bin.
 - **One run per machine.** The lock does not stop runs on two machines at
@@ -197,7 +198,7 @@ no such variant), so nothing here can empty the bin.
 One JSON object per line, appended and flushed before each next step:
 `time_utc`, `event` (`run_start` with the ids, `yes_delete`, `max` and the
 manifest's path and SHA-256; `gather_failed`, `dry_run`, `planned`,
-`recheck_failed`, `refused_on_recheck`, `intent`, `recycled`, `failed`,
+`bin_incomplete`, `recheck_failed`, `refused_on_recheck`, `intent`, `recycled`, `failed`,
 `kept_copy_lost`, `verified`, `verify_failed`, `restore_intent`, `restored`,
 `restore_failed`), `media_id`, `name`, `files` (name, size, MD5), `evidence`,
 `detail`. URLs are redacted and tokens are never written. If a log write

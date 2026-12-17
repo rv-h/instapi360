@@ -415,8 +415,13 @@ async fn verify<O: CloudOps>(
         if let Some(why) = why {
             audit_or_warn(log, "kept_copy_lost", Some(d), &why);
             return match recover_checked(ops, s, &d.id).await {
-                Ok(()) => {
-                    audit_or_warn(log, "restored", Some(d), "automatic: kept copy not intact");
+                Ok(note) => {
+                    let detail = if note.is_empty() {
+                        "automatic: kept copy not intact".to_string()
+                    } else {
+                        format!("automatic: kept copy not intact; {note}")
+                    };
+                    audit_or_warn(log, "restored", Some(d), &detail);
                     Err(anyhow!(
                         "{why}; {} was restored from the recycle bin; stopped",
                         d.id
@@ -451,8 +456,13 @@ async fn verify<O: CloudOps>(
     Ok(())
 }
 
+/// Note added to a `restored` audit line when the bin listing could not be
+/// shown complete, so "not in the bin" rests on the live listing alone.
+const BIN_UNPROVEN: &str = "recycle bin listing incomplete: out-of-bin not proven";
+
 /// Call `recover` and check the item is back: out of the bin and listed.
-async fn recover_checked<O: CloudOps>(ops: &O, s: &Session, id: &MediaId) -> Result<()> {
+/// Returns a note for the audit detail ("" when the bin listing was complete).
+async fn recover_checked<O: CloudOps>(ops: &O, s: &Session, id: &MediaId) -> Result<&'static str> {
     ops.recover(s, id).await?;
     let bin = bin_listing(ops, s).await?;
     let listing = list_all(|c| ops.list_page(s, c))
@@ -461,7 +471,7 @@ async fn recover_checked<O: CloudOps>(ops: &O, s: &Session, id: &MediaId) -> Res
     if bin.ids.contains(id) || !listing.items.iter().any(|m| &m.id == id) {
         bail!("{id} is not back in the cloud listing (or still in the recycle bin) after the call");
     }
-    Ok(())
+    Ok(if bin.complete { "" } else { BIN_UNPROVEN })
 }
 
 async fn kept_intact<O: CloudOps>(
@@ -514,13 +524,20 @@ pub async fn run_restore<O: CloudOps>(
             verdict: Err(delete_guard::Refusal::NoEvidence),
         };
         audit(log, "restore_intent", Some(&d), "recover")?;
-        if let Err(e) = recover_checked(ops, s, id).await {
-            let e = redact_urls(&format!("{e:#}"));
-            audit_or_warn(log, "restore_failed", Some(&d), &e);
-            bail!("restoring {id} failed: {e}");
+        let note = match recover_checked(ops, s, id).await {
+            Ok(note) => note,
+            Err(e) => {
+                let e = redact_urls(&format!("{e:#}"));
+                audit_or_warn(log, "restore_failed", Some(&d), &e);
+                bail!("restoring {id} failed: {e}");
+            }
+        };
+        audit(log, "restored", Some(&d), note)?;
+        if note.is_empty() {
+            writeln!(out, "restored {id}")?;
+        } else {
+            writeln!(out, "restored {id} (note: {note})")?;
         }
-        audit(log, "restored", Some(&d), "")?;
-        writeln!(out, "restored {id}")?;
     }
     Ok(())
 }
@@ -1116,6 +1133,7 @@ mod tests {
             r.out
         );
         assert!(r.out.contains("REFUSED  dupe"), "{}", r.out);
+        assert!(r.out.contains("no identical copy stays"), "{}", r.out);
         assert!(events(&r).contains(&"bin_incomplete".to_string()));
     }
 
@@ -1141,6 +1159,14 @@ mod tests {
             r.out
         );
         assert!(events(&r).contains(&"verified".to_string()));
+        // "keep" stays in a bin without a total, so restoring "other" can't
+        // prove it left the bin: the restore says so in the audit line.
+        let (res, log) = restore(&f, &["other"]).await;
+        res.unwrap();
+        assert!(
+            log.contains("\"restored\"") && log.contains(BIN_UNPROVEN),
+            "{log}"
+        );
     }
 
     #[tokio::test]
