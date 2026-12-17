@@ -525,6 +525,10 @@ mod tests {
         fail_recover: bool,
         /// The bin listing reports a larger total than it returns.
         short_bin: bool,
+        /// The bin listing never shows this id (a lagging bin).
+        bin_hides: Option<String>,
+        /// `list_page` fails from this call number on (1-based).
+        fail_list_from: Option<usize>,
     }
 
     fn part(n: &str, size: u64, md5: Option<&str>) -> FilePart {
@@ -603,7 +607,17 @@ mod tests {
             _: &Session,
             _: PageCursor,
         ) -> instapi360_cloud::Result<MediaPage> {
-            self.calls.borrow_mut().push("list".into());
+            let n = {
+                let mut c = self.calls.borrow_mut();
+                c.push("list".into());
+                c.iter().filter(|c| *c == "list").count()
+            };
+            if self.fail_list_from.is_some_and(|k| n >= k) {
+                return Err(Error::Api {
+                    code: 503,
+                    message: "busy".into(),
+                });
+            }
             let mut items = self.live.borrow().clone();
             if self.lagging_listing {
                 items.extend(self.bin.borrow().iter().cloned());
@@ -676,7 +690,14 @@ mod tests {
             _: &Session,
             _: PageCursor,
         ) -> instapi360_cloud::Result<MediaPage> {
-            let mut p = page(self.bin.borrow().clone());
+            let items: Vec<Media> = self
+                .bin
+                .borrow()
+                .iter()
+                .filter(|m| Some(&m.id.0) != self.bin_hides.as_ref())
+                .cloned()
+                .collect();
+            let mut p = page(items);
             if self.short_bin {
                 p.total = p.total.map(|t| t + 1);
             }
@@ -1036,15 +1057,12 @@ mod tests {
             ..Fake::dupes()
         };
         let r = run(&f, args(&["dupe"], true)).await;
+        let e = r.res.as_ref().unwrap_err();
         assert!(
-            r.res
-                .as_ref()
-                .unwrap_err()
+            e.chain().any(|c| c
                 .to_string()
-                .contains("listing cloud media")
-                || r.res.as_ref().unwrap_err().chain().any(|c| c
-                    .to_string()
-                    .contains("recycle bin listing came back incomplete"))
+                .contains("recycle bin listing came back incomplete")),
+            "{e:#}"
         );
         assert!(f.recycles().is_empty());
         assert!(events(&r).contains(&"gather_failed".to_string()));
@@ -1069,14 +1087,41 @@ mod tests {
 
     #[tokio::test]
     async fn kept_copy_is_checked_even_if_bin_lags() {
-        // The recycled id is not visible in the bin yet, and the kept copy
-        // vanished: the kept-copy check still runs first and restores.
+        // The recycled id never shows in the bin listing (lag), and the kept
+        // copy vanished: the kept-copy check runs first and restores.
         let f = Fake {
             concurrent_recycle: Some("keep".into()),
+            bin_hides: Some("dupe".into()),
             ..Fake::dupes()
         };
         let r = run(&f, args(&["dupe"], true)).await;
+        let e = r.res.as_ref().unwrap_err().to_string();
+        assert!(e.contains("was restored"), "{e}");
+        assert!(!e.contains("not in the recycle bin"), "{e}");
         assert!(events(&r).contains(&"kept_copy_lost".to_string()));
+    }
+
+    #[tokio::test]
+    async fn kept_check_errors_fail_toward_restoring() {
+        // Calls 1 and 2 are the plan and re-check listings; the kept-copy
+        // check's listing (3) and the restore's check fail.
+        let f = Fake {
+            fail_list_from: Some(3),
+            ..Fake::dupes()
+        };
+        let r = run(&f, args(&["dupe"], true)).await;
+        let e = r.res.as_ref().unwrap_err().to_string();
+        assert!(
+            e.contains("could not be checked") && e.contains("FAILED"),
+            "{e}"
+        );
+        assert!(f.calls.borrow().contains(&"recover dupe".to_string()));
+        let ev = events(&r);
+        assert!(
+            ev.contains(&"kept_copy_lost".to_string())
+                && ev.contains(&"restore_failed".to_string()),
+            "{ev:?}"
+        );
     }
 
     #[tokio::test]

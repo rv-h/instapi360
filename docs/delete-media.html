@@ -214,7 +214,7 @@ instapi360 --region us recycle-bin                          # look</pre>
 <tr><td><code>--audit-log PATH</code></td><td>JSON lines, appended. Default <code>delete-audit.jsonl</code> in the config directory.</td></tr>
 </table>
 <p>Audit fields: <code>time_utc</code>, <code>event</code> (<code>run_start</code> with ids, <code>yes_delete</code>, <code>max</code>, manifest path and SHA-256; <code>gather_failed</code>, <code>dry_run</code>, <code>planned</code>, <code>recheck_failed</code>, <code>refused_on_recheck</code>, <code>intent</code>, <code>recycled</code>, <code>failed</code>, <code>kept_copy_lost</code>, <code>verified</code>, <code>verify_failed</code>, <code>restore_intent</code>, <code>restored</code>, <code>restore_failed</code>), <code>media_id</code>, <code>name</code>, <code>files</code>, <code>evidence</code>, <code>detail</code>. URLs redacted, no tokens.</p>
-<p>Tests: 26 rule tests (<code>delete_guard.rs</code>), 3 parser tests and 10 HTTP tests against a local fake server (<code>client.rs</code>, <code>tests/recycle_http.rs</code>), 27 command-flow tests with an in-memory cloud (<code>delete_cmd.rs</code>).</p>
+<p>Tests: 26 rule tests (<code>delete_guard.rs</code>), 3 parser tests and 10 HTTP tests against a local fake server (<code>client.rs</code>, <code>tests/recycle_http.rs</code>), 28 command-flow tests with an in-memory cloud (<code>delete_cmd.rs</code>).</p>
 </details>
 </main>
 <script>

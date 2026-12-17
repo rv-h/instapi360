@@ -201,7 +201,7 @@ warning goes to stderr.
 |---|---|---|
 | Rules (pure, no I/O) | `crates/instapi360-cloud/src/delete_guard.rs` | 26 unit tests: ids, sibling and last-copy rules, size 0 and listing mismatch, manifest rules, re-check |
 | Endpoints | `crates/instapi360-cloud/src/client.rs` (`recycle_media`, `recover_media`, `list_recycle_bin`, `EditAction`, `redact_urls`) | 3 unit tests (`coverMd5` ignored, no signed query in a file name, URL redaction); 10 tests in `tests/recycle_http.rs` (plus 16 read and download tests in `tests/api_http.rs`): exact method, path, body and headers against a local fake server; error envelope, 401, non-JSON, explicit success needed, URLs redacted |
-| Command flow | `crates/instapi360-cli/src/delete_cmd.rs` | 27 tests with an in-memory cloud: dry run calls nothing, real run audits and verifies, refusals call nothing, API failure, silent no-op, kept copy changing mid-run, kept copy in the bin behind a lagging listing, kept copy recycled concurrently (restored at once), incomplete listing, dropped file, manifest evidence, audit write failures, restore checked, run lock |
+| Command flow | `crates/instapi360-cli/src/delete_cmd.rs` | 28 tests with an in-memory cloud: dry run calls nothing, real run audits and verifies, refusals call nothing, API failure, silent no-op, kept copy changing mid-run, kept copy in the bin behind a lagging listing, kept copy recycled concurrently (restored at once), incomplete listing, dropped file, manifest evidence, audit write failures, restore checked, run lock |
 
 ## Using it from the ingest drain
 
