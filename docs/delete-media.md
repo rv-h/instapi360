@@ -78,8 +78,8 @@ output says which ids, if any, were already moved to the bin.
       kept copy;
    2. write an `intent` line to the audit log (if the log cannot be written,
       stop before the call);
-   3. call `POST /cloud/service/media/edit/one` with
-      `{"mediaId": "<id>", "action": "to_recycle"}`; success needs a 2xx
+   3. call `PUT /cloud/service/media/edit/one?mediaId=<id>&action=to_recycle`
+      (request parameters, no JSON body); success needs a 2xx
       status and an explicit `code: 0` (a body like `{}` is a failure);
    4. write `recycled` (or `failed` and stop);
    5. verify, kept copy first: it must be live, not in the bin, and resolve
@@ -156,13 +156,22 @@ copy stays in the cloud and no NAS manifest entry`.
 
 ## Where the endpoint comes from
 
-Read, not probed. No delete-like call was made to find it.
+Path and fields read from Studio; the method found by probing with a media
+id that does not exist (no real item was touched).
+
+- 2026-12-18 probes with `mediaId=1` (not found): POST, GET and PATCH answer
+  "Request method ... not supported"; PUT with a JSON body answers "Required
+  String parameter 'mediaId' is not present"; PUT with a query string or a
+  form body reaches the handler (code `1002001`, media does not exist). The
+  server validates `action` (`to_recycle` and `recover` pass). `edit/multi`
+  takes PUT with a JSON body `{"mediaIds": [...], "action": ...}` (unused here).
+  The first real run with POST failed safely (400, nothing changed).
 
 - Insta360 Studio's binary (read with `strings` on the installed app, Stubby,
   2026-12-17) pairs `/cloud/service/media/edit/one` (field `mediaId`) and
   `/cloud/service/media/edit/multi` (field `mediaIds`) with an `action` field
   whose values `to_recycle`, `recover` and `delete` sit beside them, near a
-  `delete_media_list_callback` handler, `POST` and `Content-Length`.
+  `delete_media_list_callback` handler.
 - `/cloud/service/media/view/deleteList?pageNumber=&pageSize=&tag=recycle`
   lists the recycle bin (beside `ProcessRecycleBinMedia`, `reserveDays`,
   `recycle_time`).

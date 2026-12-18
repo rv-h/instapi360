@@ -314,7 +314,7 @@ impl Client {
     // inferred from those strings; see docs/delete-media.md, "Limitations".
 
     /// Move one item to the cloud recycle bin
-    /// (`POST service-*/cloud/service/media/edit/one`, `action: to_recycle`).
+    /// (`PUT service-*/cloud/service/media/edit/one?mediaId=&action=to_recycle`).
     ///
     /// Callers must only reach this through the checks in
     /// [`crate::delete_guard`]; the CLI's `delete` command does.
@@ -323,16 +323,24 @@ impl Client {
     }
 
     /// Restore one item from the recycle bin
-    /// (`POST service-*/cloud/service/media/edit/one`, `action: recover`).
+    /// (`PUT service-*/cloud/service/media/edit/one?mediaId=&action=recover`).
     pub async fn recover_media(&self, session: &Session, id: &MediaId) -> Result<()> {
         self.edit_one(session, id, EditAction::Recover).await
     }
 
     async fn edit_one(&self, session: &Session, id: &MediaId, action: EditAction) -> Result<()> {
         let url = format!("{}/cloud/service/media/edit/one", self.cloud_base);
-        let body = serde_json::json!({ "mediaId": id.0, "action": action.wire() });
+        // PUT with request parameters, not JSON: probed 2026-12-18 with a
+        // media id that does not exist. POST/GET/PATCH answer "method not
+        // supported", a PUT JSON body answers "Required String parameter
+        // 'mediaId' is not present", and PUT with a query string reaches the
+        // handler (code 1002001, media not found).
+        let q = [
+            ("mediaId", id.0.clone()),
+            ("action", action.wire().to_string()),
+        ];
         let _: Option<Value> = self
-            .request_envelope(Method::POST, &url, Some(session), &[], Some(body), true)
+            .request_envelope(Method::PUT, &url, Some(session), &q, None, true)
             .await?;
         Ok(())
     }

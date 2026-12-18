@@ -90,7 +90,7 @@
   <g class="bx" id="b4"><rect x="470" y="150" width="190" height="70" rx="8"/><text class="t" x="484" y="178">Dry run (default)</text><text x="484" y="202">print plan, stop</text></g>
   <g class="bx" id="b5"><rect x="10" y="290" width="190" height="70" rx="8"/><text class="t" x="24" y="318">4 Re-check this id</text><text x="24" y="342">fresh data</text></g>
   <g class="bx" id="b6"><rect x="240" y="290" width="190" height="70" rx="8"/><text class="t" x="254" y="318">5 Audit "intent"</text><text x="254" y="342">written before call</text></g>
-  <g class="bx" id="b7"><rect x="470" y="290" width="190" height="70" rx="8"/><text class="t" x="484" y="318">6 to_recycle</text><text x="484" y="342">POST media/edit/one</text></g>
+  <g class="bx" id="b7"><rect x="470" y="290" width="190" height="70" rx="8"/><text class="t" x="484" y="318">6 to_recycle</text><text x="484" y="342">PUT media/edit/one</text></g>
   <g class="bx" id="b8"><rect x="700" y="290" width="170" height="70" rx="8"/><text class="t" x="714" y="318">7 Verify</text><text x="714" y="342">else restore at once</text></g>
   <path class="ar" id="a0" d="M200,55 L238,55"/>
   <path class="ar" id="a1" d="M430,55 L468,55"/>
@@ -125,7 +125,7 @@
 <li><b>Decide</b> (<code>delete_guard::plan</code>): every id needs evidence (section 3). One refusal refuses the run.</li>
 <li><b>Re-check</b> (<code>delete_guard::recheck</code>) with fresh data right before the call; ids of this run never count as the kept copy.</li>
 <li><b>Audit</b> <code>intent</code>, flushed. If the log can't be written, it stops before the call.</li>
-<li><b>Call</b> <code>POST /cloud/service/media/edit/one</code> with <code>{"mediaId": "&lt;id&gt;", "action": "to_recycle"}</code>. Success needs a 2xx status and an explicit <code>code: 0</code>; anything else stops the run (<code>failed</code>).</li>
+<li><b>Call</b> <code>PUT /cloud/service/media/edit/one?mediaId=&lt;id&gt;&amp;action=to_recycle</code> (request parameters, no JSON body). Success needs a 2xx status and an explicit <code>code: 0</code>; anything else stops the run (<code>failed</code>).</li>
 <li><b>Verify</b>, kept copy first: it is live, outside the bin and has the same files, or else the id is restored at once (and the restore is checked) and the run stops; then the id is in the recycle bin and gone from a complete listing. Otherwise <code>verify_failed</code> and stop.</li>
 </ol>
 </details>
@@ -182,7 +182,8 @@
 <p>Read from Insta360 Studio's binary; no delete-like call was tried to find it.</p>
 <details><summary>Sources</summary>
 <ul>
-<li>Studio's binary (<code>strings</code> on the installed app, 2026-12-17) pairs <code>/cloud/service/media/edit/one</code> (<code>mediaId</code>) and <code>/edit/multi</code> (<code>mediaIds</code>) with <code>action</code> values <code>to_recycle</code>, <code>recover</code>, <code>delete</code>, beside a <code>delete_media_list_callback</code> handler and <code>POST</code>.</li>
+<li>Studio's binary (<code>strings</code> on the installed app, 2026-12-17) pairs <code>/cloud/service/media/edit/one</code> (<code>mediaId</code>) and <code>/edit/multi</code> (<code>mediaIds</code>) with <code>action</code> values <code>to_recycle</code>, <code>recover</code>, <code>delete</code>, beside a <code>delete_media_list_callback</code> handler.</li>
+<li>The method was found on 2026-12-18 by probing with a media id that does not exist: POST, GET and PATCH are "not supported", PUT with JSON misses <code>mediaId</code>, PUT with query parameters reaches the handler ("media does not exist"). No real item was touched.</li>
 <li><code>/cloud/service/media/view/deleteList?…&amp;tag=recycle</code> lists the bin (beside <code>ProcessRecycleBinMedia</code>, <code>reserveDays</code>).</li>
 <li>A public write-up of the same private API (vanpelt/sparky, <code>tools/reframe/CLOUD.md</code>) lists <code>media/edit/{one,multi}</code> and <code>media/view/deleteList</code> among Studio's endpoints.</li>
 </ul>
@@ -231,7 +232,7 @@ instapi360 --region us recycle-bin                          # look</pre>
   // ----- flow figure -----
   var centers = { b0:[105,20], b1:[335,20], b2:[565,20], b3:[785,20], b4:[565,150], b5:[105,290], b6:[335,290], b7:[565,290], b8:[785,290] };
   var paths = {
-    real: [['b0','Check ids: explicit, 1 to 5, no "all"'],['b1','Gather: names, sizes and MD5s from the cloud'],['b2','Decide: B has an identical copy A that stays'],['b5','--yes-delete: re-check B with fresh data'],['b6','Write "intent" to the audit log first'],['b7','POST edit/one, action to_recycle'],['b8','Verify: B is in the bin, A is intact. Done.']],
+    real: [['b0','Check ids: explicit, 1 to 5, no "all"'],['b1','Gather: names, sizes and MD5s from the cloud'],['b2','Decide: B has an identical copy A that stays'],['b5','--yes-delete: re-check B with fresh data'],['b6','Write "intent" to the audit log first'],['b7','PUT edit/one, action to_recycle'],['b8','Verify: B is in the bin, A is intact. Done.']],
     dry: [['b0','Check ids: explicit, 1 to 5, no "all"'],['b1','Gather: names, sizes and MD5s from the cloud'],['b2','Decide: every id has evidence'],['b4','No --yes-delete: print the plan and stop. Nothing changed.']],
     ref: [['b0','Check ids: explicit, 1 to 5, no "all"'],['b1','Gather: names, sizes and MD5s from the cloud'],['b2','Decide: one id has no surviving copy'],['b3','Refused: the whole run stops, nothing deleted.']]
   };

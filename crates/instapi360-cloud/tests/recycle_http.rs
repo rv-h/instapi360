@@ -15,39 +15,34 @@ fn session() -> Session {
 }
 
 #[tokio::test]
-async fn recycle_posts_to_recycle_for_one_id() {
+async fn recycle_puts_to_recycle_for_one_id() {
     let (base, rx) = fake(vec![(200, r#"{"code":0,"msg":"ok"}"#)]);
     client(&base)
         .recycle_media(&session(), &MediaId("m1".into()))
         .await
         .unwrap();
     let seen = rx.recv().unwrap();
+    // PUT with request parameters (the server rejects POST and a JSON body).
     assert_eq!(
         seen.request_line,
-        "POST /cloud/service/media/edit/one HTTP/1.1"
+        "PUT /cloud/service/media/edit/one?mediaId=m1&action=to_recycle HTTP/1.1"
     );
-    let body: serde_json::Value = serde_json::from_str(&seen.body).unwrap();
-    assert_eq!(
-        body,
-        serde_json::json!({"mediaId": "m1", "action": "to_recycle"})
-    );
+    assert_eq!(seen.body, "");
     assert_eq!(seen.header("Authentication"), Some("tok"));
     assert_eq!(seen.header("X-User-Token"), Some("tok"));
-    assert!(seen
-        .header("content-type")
-        .unwrap()
-        .starts_with("application/json"));
 }
 
 #[tokio::test]
-async fn recover_posts_recover() {
+async fn recover_puts_recover() {
     let (base, rx) = fake(vec![(200, r#"{"code":0,"data":null}"#)]);
     client(&base)
         .recover_media(&session(), &MediaId("m1".into()))
         .await
         .unwrap();
-    let body: serde_json::Value = serde_json::from_str(&rx.recv().unwrap().body).unwrap();
-    assert_eq!(body["action"], "recover");
+    assert_eq!(
+        rx.recv().unwrap().request_line,
+        "PUT /cloud/service/media/edit/one?mediaId=m1&action=recover HTTP/1.1"
+    );
 }
 
 #[tokio::test]
