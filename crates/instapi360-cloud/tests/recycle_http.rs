@@ -39,9 +39,24 @@ async fn recover_puts_recover() {
         .recover_media(&session(), &MediaId("m1".into()))
         .await
         .unwrap();
+    let seen = rx.recv().unwrap();
+    assert_eq!(
+        seen.request_line,
+        "PUT /cloud/service/media/edit/one?mediaId=m1&action=recover HTTP/1.1"
+    );
+    assert_eq!(seen.body, "");
+}
+
+#[tokio::test]
+async fn media_id_is_url_encoded() {
+    let (base, rx) = fake(vec![(200, r#"{"code":0}"#)]);
+    client(&base)
+        .recycle_media(&session(), &MediaId("a b&c".into()))
+        .await
+        .unwrap();
     assert_eq!(
         rx.recv().unwrap().request_line,
-        "PUT /cloud/service/media/edit/one?mediaId=m1&action=recover HTTP/1.1"
+        "PUT /cloud/service/media/edit/one?mediaId=a+b%26c&action=to_recycle HTTP/1.1"
     );
 }
 

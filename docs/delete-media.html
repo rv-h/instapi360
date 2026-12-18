@@ -179,7 +179,7 @@
 </details>
 
 <h2>4. Where the endpoint comes from</h2>
-<p>Read from Insta360 Studio's binary; no delete-like call was tried to find it.</p>
+<p>Path and fields read from Insta360 Studio's binary; the method found by probing with a media id that does not exist (no real item touched).</p>
 <details><summary>Sources</summary>
 <ul>
 <li>Studio's binary (<code>strings</code> on the installed app, 2026-12-17) pairs <code>/cloud/service/media/edit/one</code> (<code>mediaId</code>) and <code>/edit/multi</code> (<code>mediaIds</code>) with <code>action</code> values <code>to_recycle</code>, <code>recover</code>, <code>delete</code>, beside a <code>delete_media_list_callback</code> handler.</li>
@@ -223,7 +223,7 @@ instapi360 --region us recycle-bin                          # look</pre>
 <tr><td><code>--audit-log PATH</code></td><td>JSON lines, appended. Default <code>delete-audit.jsonl</code> in the config directory.</td></tr>
 </table>
 <p>Audit fields: <code>time_utc</code>, <code>event</code> (<code>run_start</code> with ids, <code>yes_delete</code>, <code>max</code>, manifest path and SHA-256; <code>gather_failed</code>, <code>dry_run</code>, <code>planned</code>, <code>bin_incomplete</code>, <code>recheck_failed</code>, <code>refused_on_recheck</code>, <code>intent</code>, <code>recycled</code>, <code>failed</code>, <code>kept_copy_lost</code>, <code>verified</code>, <code>verify_failed</code>, <code>restore_intent</code>, <code>restored</code>, <code>restore_failed</code>), <code>media_id</code>, <code>name</code>, <code>files</code>, <code>evidence</code>, <code>detail</code>. URLs redacted, no tokens.</p>
-<p>Tests: 30 rule tests (<code>delete_guard.rs</code>), 5 parser tests and 10 HTTP tests against a local fake server (<code>client.rs</code>, <code>tests/recycle_http.rs</code>), 32 command-flow tests with an in-memory cloud (<code>delete_cmd.rs</code>).</p>
+<p>Tests: 30 rule tests (<code>delete_guard.rs</code>), 5 parser tests and 11 HTTP tests against a local fake server (<code>client.rs</code>, <code>tests/recycle_http.rs</code>), 32 command-flow tests with an in-memory cloud (<code>delete_cmd.rs</code>).</p>
 </details>
 </main>
 <script>
