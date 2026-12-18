@@ -172,12 +172,16 @@ id that does not exist (no real item was touched).
   `/cloud/service/media/edit/multi` (field `mediaIds`) with an `action` field
   whose values `to_recycle`, `recover` and `delete` sit beside them, near a
   `delete_media_list_callback` handler.
-- `/cloud/service/media/view/deleteList?pageNumber=&pageSize=&tag=recycle`
-  lists the recycle bin (beside `ProcessRecycleBinMedia`, `reserveDays`,
-  `recycle_time`).
+- The recycle bin is `/cloud/service/media/view/list?pageNumber=&pageSize=&tag=recycle`
+  (Studio's `&tag=recycle`, beside `ProcessRecycleBinMedia`, `reserveDays`,
+  `recycle_time`). Confirmed live on 2026-12-18: after the first real
+  recycle the item showed there with `total_count: 1` and `detail` gave
+  `deleteStatus: "recycle"`, while `media/view/deleteList` stayed empty (so
+  the first run's verify failed safely; nothing needed restoring).
 - A public write-up of the same private API (vanpelt/sparky,
   `tools/reframe/CLOUD.md`) also lists `media/edit/{one,multi}` and
-  `media/view/deleteList` among Studio's endpoints.
+  `media/view/deleteList` among Studio's endpoints; `deleteList` is not the
+  bin view.
 
 This client sends only `to_recycle` (delete) and `recover` (restore). The
 permanent `delete` action is not representable in the code (`EditAction` has

@@ -141,7 +141,7 @@ async fn reads_stay_lenient_about_a_missing_code() {
 async fn recycle_bin_listing_uses_recycle_tag() {
     let (base, rx) = fake(vec![(
         200,
-        r#"{"code":0,"data":{"list":[{"mediaId":"m1","mediaName":"VID_1.insv"}],"total":1}}"#,
+        r#"{"code":0,"data":{"page_number":1,"total_count":1,"total_page":1,"list":[{"mediaId":"m1","mediaName":"VID_1.insv"}]}}"#,
     )]);
     let page = client(&base)
         .list_recycle_bin(&session(), PageCursor::first(50))
@@ -152,9 +152,8 @@ async fn recycle_bin_listing_uses_recycle_tag() {
     let seen = rx.recv().unwrap();
     assert!(seen
         .request_line
-        .starts_with("GET /cloud/service/media/view/deleteList?"));
+        .starts_with("GET /cloud/service/media/view/list?"));
     assert!(seen.request_line.contains("tag=recycle"));
-    assert!(seen.request_line.contains("lastUpdatePosition=0"));
     assert!(seen.request_line.contains("pageNumber=1"));
     assert!(seen.request_line.contains("pageSize=50"));
 }

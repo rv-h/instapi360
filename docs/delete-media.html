@@ -184,7 +184,7 @@
 <ul>
 <li>Studio's binary (<code>strings</code> on the installed app, 2026-12-17) pairs <code>/cloud/service/media/edit/one</code> (<code>mediaId</code>) and <code>/edit/multi</code> (<code>mediaIds</code>) with <code>action</code> values <code>to_recycle</code>, <code>recover</code>, <code>delete</code>, beside a <code>delete_media_list_callback</code> handler.</li>
 <li>The method was found on 2026-12-18 by probing with a media id that does not exist: POST, GET and PATCH are "not supported", PUT with JSON misses <code>mediaId</code>, PUT with query parameters reaches the handler ("media does not exist"). No real item was touched.</li>
-<li><code>/cloud/service/media/view/deleteList?…&amp;tag=recycle</code> lists the bin (beside <code>ProcessRecycleBinMedia</code>, <code>reserveDays</code>).</li>
+<li><code>/cloud/service/media/view/list?…&amp;tag=recycle</code> lists the bin (beside <code>ProcessRecycleBinMedia</code>, <code>reserveDays</code>). Confirmed live on 2026-12-18; <code>media/view/deleteList</code> stayed empty for a recycled item, so it is not the bin view.</li>
 <li>A public write-up of the same private API (vanpelt/sparky, <code>tools/reframe/CLOUD.md</code>) lists <code>media/edit/{one,multi}</code> and <code>media/view/deleteList</code> among Studio's endpoints.</li>
 </ul>
 </details>

@@ -307,8 +307,10 @@ impl Client {
     // Endpoint source (read, not probed): Insta360 Studio's binary pairs
     // `/cloud/service/media/edit/one` (field `mediaId`) and `.../edit/multi`
     // (field `mediaIds`) with an `action` whose values are `to_recycle`,
-    // `recover` and `delete`, and lists the recycle bin with
-    // `/cloud/service/media/view/deleteList?pageNumber&pageSize&tag=recycle`.
+    // `recover` and `delete`, and a `&tag=recycle` listing. The bin is
+    // `media/view/list?...&tag=recycle` (confirmed live 2026-12-18: a recycled
+    // item shows there with `total_count`); `media/view/deleteList` returned an
+    // empty list for the same item, so it is not the bin view.
     // This crate sends only `to_recycle` and `recover`; the permanent `delete`
     // action has no representation here (see [`EditAction`]). The body shape is
     // inferred from those strings; see docs/delete-media.md, "Limitations".
@@ -346,21 +348,17 @@ impl Client {
     }
 
     /// List the recycle bin, one page
-    /// (`GET service-*/cloud/service/media/view/deleteList?pageNumber&pageSize&tag=recycle&lastUpdatePosition=0`).
+    /// (`GET service-*/cloud/service/media/view/list?pageNumber&pageSize&tag=recycle`).
     pub async fn list_recycle_bin(
         &self,
         session: &Session,
         cursor: PageCursor,
     ) -> Result<MediaPage> {
-        let url = format!("{}/cloud/service/media/view/deleteList", self.cloud_base);
+        let url = format!("{}/cloud/service/media/view/list", self.cloud_base);
         let q = [
             ("pageNumber", cursor.page.to_string()),
             ("pageSize", cursor.count.to_string()),
             ("tag", "recycle".to_string()),
-            // Required by the server ("Required Long parameter
-            // 'lastUpdatePosition' is not present"); 0 = from the start, as
-            // in `media/view/searchList?lastUpdatePosition=0`.
-            ("lastUpdatePosition", "0".to_string()),
         ];
         let raw: Value = self
             .request(Method::GET, &url, Some(session), &q, None)
