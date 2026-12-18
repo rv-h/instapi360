@@ -149,6 +149,9 @@ async fn recycle_bin_listing_uses_recycle_tag() {
         .unwrap();
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].id, MediaId("m1".into()));
+    // The live `total_count` is read, so the bin can be shown complete.
+    assert_eq!(page.total, Some(1));
+    assert!(page.next.is_none());
     let seen = rx.recv().unwrap();
     assert!(seen
         .request_line

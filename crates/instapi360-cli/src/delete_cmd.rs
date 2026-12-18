@@ -104,8 +104,8 @@ const MAX_PAGES: u32 = 1000;
 
 /// A whole listing, and whether it is known complete: either the API's
 /// `total` was reported on every page and the items received reach it, or no
-/// page reported a total and the listing is empty (the live recycle bin
-/// answers an empty bin without a total). A non-empty listing without a
+/// page reported a total and the listing is empty (an empty answer may
+/// leave the total out). A non-empty listing without a
 /// total, or pages that mix with and without one, are never complete: a
 /// server that caps its page size would make a short page look like the end.
 #[derive(Debug)]
