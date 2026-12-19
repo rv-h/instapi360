@@ -307,14 +307,16 @@ impl Client {
     // Endpoint source (read, not probed): Insta360 Studio's binary pairs
     // `/cloud/service/media/edit/one` (field `mediaId`) and `.../edit/multi`
     // (field `mediaIds`) with an `action` whose values are `to_recycle`,
-    // `recover` and `delete`, and lists the recycle bin with
-    // `/cloud/service/media/view/deleteList?pageNumber&pageSize&tag=recycle`.
+    // `recover` and `delete`, and a `&tag=recycle` listing. The bin is
+    // `media/view/list?...&tag=recycle` (confirmed live 2026-12-18: a recycled
+    // item shows there with `total_count`); `media/view/deleteList` returned an
+    // empty list for the same item, so it is not the bin view.
     // This crate sends only `to_recycle` and `recover`; the permanent `delete`
     // action has no representation here (see [`EditAction`]). The body shape is
     // inferred from those strings; see docs/delete-media.md, "Limitations".
 
     /// Move one item to the cloud recycle bin
-    /// (`POST service-*/cloud/service/media/edit/one`, `action: to_recycle`).
+    /// (`PUT service-*/cloud/service/media/edit/one?mediaId=&action=to_recycle`).
     ///
     /// Callers must only reach this through the checks in
     /// [`crate::delete_guard`]; the CLI's `delete` command does.
@@ -323,36 +325,40 @@ impl Client {
     }
 
     /// Restore one item from the recycle bin
-    /// (`POST service-*/cloud/service/media/edit/one`, `action: recover`).
+    /// (`PUT service-*/cloud/service/media/edit/one?mediaId=&action=recover`).
     pub async fn recover_media(&self, session: &Session, id: &MediaId) -> Result<()> {
         self.edit_one(session, id, EditAction::Recover).await
     }
 
     async fn edit_one(&self, session: &Session, id: &MediaId, action: EditAction) -> Result<()> {
         let url = format!("{}/cloud/service/media/edit/one", self.cloud_base);
-        let body = serde_json::json!({ "mediaId": id.0, "action": action.wire() });
+        // PUT with request parameters, not JSON: probed 2026-12-18 with a
+        // media id that does not exist. POST/GET/PATCH answer "method not
+        // supported", a PUT JSON body answers "Required String parameter
+        // 'mediaId' is not present", and PUT with a query string reaches the
+        // handler (code 1002001, media not found).
+        let q = [
+            ("mediaId", id.0.clone()),
+            ("action", action.wire().to_string()),
+        ];
         let _: Option<Value> = self
-            .request_envelope(Method::POST, &url, Some(session), &[], Some(body), true)
+            .request_envelope(Method::PUT, &url, Some(session), &q, None, true)
             .await?;
         Ok(())
     }
 
     /// List the recycle bin, one page
-    /// (`GET service-*/cloud/service/media/view/deleteList?pageNumber&pageSize&tag=recycle&lastUpdatePosition=0`).
+    /// (`GET service-*/cloud/service/media/view/list?pageNumber&pageSize&tag=recycle`).
     pub async fn list_recycle_bin(
         &self,
         session: &Session,
         cursor: PageCursor,
     ) -> Result<MediaPage> {
-        let url = format!("{}/cloud/service/media/view/deleteList", self.cloud_base);
+        let url = format!("{}/cloud/service/media/view/list", self.cloud_base);
         let q = [
             ("pageNumber", cursor.page.to_string()),
             ("pageSize", cursor.count.to_string()),
             ("tag", "recycle".to_string()),
-            // Required by the server ("Required Long parameter
-            // 'lastUpdatePosition' is not present"); 0 = from the start, as
-            // in `media/view/searchList?lastUpdatePosition=0`.
-            ("lastUpdatePosition", "0".to_string()),
         ];
         let raw: Value = self
             .request(Method::GET, &url, Some(session), &q, None)

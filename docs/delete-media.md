@@ -78,8 +78,8 @@ output says which ids, if any, were already moved to the bin.
       kept copy;
    2. write an `intent` line to the audit log (if the log cannot be written,
       stop before the call);
-   3. call `POST /cloud/service/media/edit/one` with
-      `{"mediaId": "<id>", "action": "to_recycle"}`; success needs a 2xx
+   3. call `PUT /cloud/service/media/edit/one?mediaId=<id>&action=to_recycle`
+      (request parameters, no JSON body); success needs a 2xx
       status and an explicit `code: 0` (a body like `{}` is a failure);
    4. write `recycled` (or `failed` and stop);
    5. verify, kept copy first: it must be live, not in the bin, and resolve
@@ -156,19 +156,32 @@ copy stays in the cloud and no NAS manifest entry`.
 
 ## Where the endpoint comes from
 
-Read, not probed. No delete-like call was made to find it.
+Path and fields read from Studio; the method found by probing with a media
+id that does not exist (no real item was touched).
+
+- 2026-12-18 probes with `mediaId=1` (not found): POST, GET and PATCH answer
+  "Request method ... not supported"; PUT with a JSON body answers "Required
+  String parameter 'mediaId' is not present"; PUT with a query string or a
+  form body reaches the handler (code `1002001`, media does not exist). The
+  server validates `action` (`to_recycle` and `recover` pass). `edit/multi`
+  takes PUT with a JSON body `{"mediaIds": [...], "action": ...}` (unused here).
+  The first real run with POST failed safely (400, nothing changed).
 
 - Insta360 Studio's binary (read with `strings` on the installed app, Stubby,
   2026-12-17) pairs `/cloud/service/media/edit/one` (field `mediaId`) and
   `/cloud/service/media/edit/multi` (field `mediaIds`) with an `action` field
   whose values `to_recycle`, `recover` and `delete` sit beside them, near a
-  `delete_media_list_callback` handler, `POST` and `Content-Length`.
-- `/cloud/service/media/view/deleteList?pageNumber=&pageSize=&tag=recycle`
-  lists the recycle bin (beside `ProcessRecycleBinMedia`, `reserveDays`,
-  `recycle_time`).
+  `delete_media_list_callback` handler.
+- The recycle bin is `/cloud/service/media/view/list?pageNumber=&pageSize=&tag=recycle`
+  (Studio's `&tag=recycle`, beside `ProcessRecycleBinMedia`, `reserveDays`,
+  `recycle_time`). Confirmed live on 2026-12-18: after the first real
+  recycle the item showed there with `total_count: 1` and `detail` gave
+  `deleteStatus: "recycle"`, while `media/view/deleteList` stayed empty (so
+  the first run's verify failed safely; nothing needed restoring).
 - A public write-up of the same private API (vanpelt/sparky,
   `tools/reframe/CLOUD.md`) also lists `media/edit/{one,multi}` and
-  `media/view/deleteList` among Studio's endpoints.
+  `media/view/deleteList` among Studio's endpoints; `deleteList` is not the
+  bin view.
 
 This client sends only `to_recycle` (delete) and `recover` (restore). The
 permanent `delete` action is not representable in the code (`EditAction` has
@@ -236,7 +249,7 @@ warning goes to stderr.
 | Piece | File | Tests |
 |---|---|---|
 | Rules (pure, no I/O) | `crates/instapi360-cloud/src/delete_guard.rs` | 30 unit tests: ids, sibling and last-copy rules, size 0 and listing mismatch, manifest rules (version 1 and 2), MD5 in hex or base64, re-check |
-| Endpoints | `crates/instapi360-cloud/src/client.rs` (`recycle_media`, `recover_media`, `list_recycle_bin`, `EditAction`, `redact_urls`) | 5 unit tests (`coverMd5` ignored, no signed query in a file name, URL redaction, strict bin parsing); 10 tests in `tests/recycle_http.rs` (plus 16 read and download tests in `tests/api_http.rs`): exact method, path, body and headers against a local fake server; error envelope, 401, non-JSON, explicit success needed, URLs redacted |
+| Endpoints | `crates/instapi360-cloud/src/client.rs` (`recycle_media`, `recover_media`, `list_recycle_bin`, `EditAction`, `redact_urls`) | 5 unit tests (`coverMd5` ignored, no signed query in a file name, URL redaction, strict bin parsing); 11 tests in `tests/recycle_http.rs` (plus 16 read and download tests in `tests/api_http.rs`): exact method, path, body and headers against a local fake server; error envelope, 401, non-JSON, explicit success needed, URLs redacted |
 | Command flow | `crates/instapi360-cli/src/delete_cmd.rs` | 32 tests with an in-memory cloud: dry run calls nothing, real run audits and verifies, refusals call nothing, API failure, silent no-op, kept copy changing mid-run, kept copy in the bin behind a lagging listing, kept copy recycled concurrently (restored at once), incomplete bin turns off cloud-copy evidence, manifest run with an unprovable bin, dropped file, manifest evidence (version 1 and 2), audit write failures, restore checked, run lock |
 
 ## Using it from the ingest drain

@@ -15,39 +15,49 @@ fn session() -> Session {
 }
 
 #[tokio::test]
-async fn recycle_posts_to_recycle_for_one_id() {
+async fn recycle_puts_to_recycle_for_one_id() {
     let (base, rx) = fake(vec![(200, r#"{"code":0,"msg":"ok"}"#)]);
     client(&base)
         .recycle_media(&session(), &MediaId("m1".into()))
         .await
         .unwrap();
     let seen = rx.recv().unwrap();
+    // PUT with request parameters (the server rejects POST and a JSON body).
     assert_eq!(
         seen.request_line,
-        "POST /cloud/service/media/edit/one HTTP/1.1"
+        "PUT /cloud/service/media/edit/one?mediaId=m1&action=to_recycle HTTP/1.1"
     );
-    let body: serde_json::Value = serde_json::from_str(&seen.body).unwrap();
-    assert_eq!(
-        body,
-        serde_json::json!({"mediaId": "m1", "action": "to_recycle"})
-    );
+    assert_eq!(seen.body, "");
     assert_eq!(seen.header("Authentication"), Some("tok"));
     assert_eq!(seen.header("X-User-Token"), Some("tok"));
-    assert!(seen
-        .header("content-type")
-        .unwrap()
-        .starts_with("application/json"));
 }
 
 #[tokio::test]
-async fn recover_posts_recover() {
+async fn recover_puts_recover() {
     let (base, rx) = fake(vec![(200, r#"{"code":0,"data":null}"#)]);
     client(&base)
         .recover_media(&session(), &MediaId("m1".into()))
         .await
         .unwrap();
-    let body: serde_json::Value = serde_json::from_str(&rx.recv().unwrap().body).unwrap();
-    assert_eq!(body["action"], "recover");
+    let seen = rx.recv().unwrap();
+    assert_eq!(
+        seen.request_line,
+        "PUT /cloud/service/media/edit/one?mediaId=m1&action=recover HTTP/1.1"
+    );
+    assert_eq!(seen.body, "");
+}
+
+#[tokio::test]
+async fn media_id_is_url_encoded() {
+    let (base, rx) = fake(vec![(200, r#"{"code":0}"#)]);
+    client(&base)
+        .recycle_media(&session(), &MediaId("a b&c".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        rx.recv().unwrap().request_line,
+        "PUT /cloud/service/media/edit/one?mediaId=a+b%26c&action=to_recycle HTTP/1.1"
+    );
 }
 
 #[tokio::test]
@@ -131,7 +141,7 @@ async fn reads_stay_lenient_about_a_missing_code() {
 async fn recycle_bin_listing_uses_recycle_tag() {
     let (base, rx) = fake(vec![(
         200,
-        r#"{"code":0,"data":{"list":[{"mediaId":"m1","mediaName":"VID_1.insv"}],"total":1}}"#,
+        r#"{"code":0,"data":{"page_number":1,"total_count":1,"total_page":1,"list":[{"mediaId":"m1","mediaName":"VID_1.insv"}]}}"#,
     )]);
     let page = client(&base)
         .list_recycle_bin(&session(), PageCursor::first(50))
@@ -139,12 +149,14 @@ async fn recycle_bin_listing_uses_recycle_tag() {
         .unwrap();
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].id, MediaId("m1".into()));
+    // The live `total_count` is read, so the bin can be shown complete.
+    assert_eq!(page.total, Some(1));
+    assert!(page.next.is_none());
     let seen = rx.recv().unwrap();
     assert!(seen
         .request_line
-        .starts_with("GET /cloud/service/media/view/deleteList?"));
+        .starts_with("GET /cloud/service/media/view/list?"));
     assert!(seen.request_line.contains("tag=recycle"));
-    assert!(seen.request_line.contains("lastUpdatePosition=0"));
     assert!(seen.request_line.contains("pageNumber=1"));
     assert!(seen.request_line.contains("pageSize=50"));
 }
