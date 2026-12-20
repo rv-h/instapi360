@@ -129,6 +129,14 @@ enum Command {
         /// `delete-audit.jsonl`.
         #[arg(long)]
         audit_log: Option<PathBuf>,
+        /// Owner override: recycle this id (one of MEDIA_IDS) even though the
+        /// rules refuse it. At most 2 per run; needs --override-reason.
+        #[arg(long = "override-id")]
+        override_ids: Vec<String>,
+        /// The owner's go for the override, quoted with date and time
+        /// (at least 20 characters); written to the audit log.
+        #[arg(long)]
+        override_reason: Option<String>,
     },
     /// Move media back out of the cloud recycle bin (undo `delete`).
     Restore {
@@ -367,6 +375,8 @@ async fn main() -> Result<()> {
             manifest,
             max,
             audit_log,
+            override_ids,
+            override_reason,
         } => {
             let (manifest, manifest_source) = match manifest {
                 Some(p) => {
@@ -386,6 +396,8 @@ async fn main() -> Result<()> {
                 manifest,
                 manifest_source,
                 yes_delete: *yes_delete,
+                override_ids: override_ids.clone(),
+                override_reason: override_reason.clone(),
             };
             // Check the ids before touching the network or the token.
             instapi360_cloud::delete_guard::validate_ids(&args.ids, args.max)

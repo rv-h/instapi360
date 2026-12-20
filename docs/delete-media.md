@@ -39,6 +39,7 @@ instapi360 --region us recycle-bin
 | `--yes-delete` | Do it. Without it the command is a dry run. |
 | `--manifest PATH` | NAS import manifest (JSON, version 1 with MD5s or version 2 with SHA-256s) used as evidence. |
 | `--max N` | Per-run cap, 1 to 5 (default 5). A value above 5 is refused. |
+| `--override-id ID` + `--override-reason TEXT` | Owner override: recycle a named id of this run although the rules refuse it (never one that is not found). At most 2 per run; the reason must quote the owner's go with date and time (20+ characters). The refusal and the reason go to the audit log (`override` event); every other id stays under the normal rules, and the run still verifies the bin. Added 2026-12-19 for two items Helio ordered gone ("get rid of them", 8:47 PM ET). |
 | `--audit-log PATH` | Audit log (JSON lines, appended). Default: `delete-audit.jsonl` in the config directory (`~/.config/instapi360/` on Linux, `~/Library/Application Support/com.instapi360.instapi360/` on macOS). |
 
 Exit status is non-zero when anything is refused or fails; in that case the
@@ -236,7 +237,7 @@ no such variant), so nothing here can empty the bin.
 
 One JSON object per line, appended and flushed before each next step:
 `time_utc`, `event` (`run_start` with the ids, `yes_delete`, `max` and the
-manifest's path and SHA-256; `gather_failed`, `dry_run`, `planned`,
+manifest's path and SHA-256; `gather_failed`, `dry_run`, `planned`, `override`,
 `bin_incomplete`, `recheck_failed`, `refused_on_recheck`, `intent`, `recycled`, `failed`,
 `kept_copy_lost`, `verified`, `verify_failed`, `restore_intent`, `restored`,
 `restore_failed`), `media_id`, `name`, `files` (name, size, MD5), `evidence`,

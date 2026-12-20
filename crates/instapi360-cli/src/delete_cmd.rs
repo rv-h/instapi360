@@ -60,6 +60,11 @@ pub struct DeleteArgs {
     /// Where the manifest came from (path and SHA-256), for the audit log.
     pub manifest_source: Option<String>,
     pub yes_delete: bool,
+    /// `--override-id` values (checked against the ids by
+    /// [`delete_guard::validate_override`]).
+    pub override_ids: Vec<String>,
+    /// `--override-reason`: the owner's words, date and time.
+    pub override_reason: Option<String>,
 }
 
 /// Where the command writes: the user's terminal and the append-only audit log.
@@ -307,6 +312,12 @@ pub async fn run_delete<O: CloudOps>(
 ) -> Result<Vec<MediaId>> {
     let Sinks { out, audit: log } = sinks;
     let targets = delete_guard::validate_ids(&args.ids, args.max).map_err(|e| anyhow!("{e}"))?;
+    let ov = delete_guard::validate_override(
+        &args.override_ids,
+        args.override_reason.as_deref(),
+        &targets,
+    )
+    .map_err(|e| anyhow!("{e}"))?;
     let dry = !args.yes_delete;
     audit(
         log,
@@ -317,6 +328,8 @@ pub async fn run_delete<O: CloudOps>(
             "yes_delete": args.yes_delete,
             "max": args.max,
             "manifest": args.manifest_source,
+            "override_ids": ov.as_ref().map(|o| ids_text(&o.ids)),
+            "override_reason": ov.as_ref().map(|o| o.reason.clone()),
         })
         .to_string(),
     )?;
@@ -328,11 +341,24 @@ pub async fn run_delete<O: CloudOps>(
         writeln!(out, "NOTE: {note}")?;
         audit(log, "bin_incomplete", None, note)?;
     }
-    let plan = delete_guard::plan(&targets, &cloud, args.manifest.as_ref());
+    let mut plan = delete_guard::plan(&targets, &cloud, args.manifest.as_ref());
+    plan.decisions = plan
+        .decisions
+        .into_iter()
+        .map(|d| delete_guard::apply_override(d, ov.as_ref()))
+        .collect();
 
     for d in &plan.decisions {
         print_decision(out, d, dry)?;
         audit(log, if dry { "dry_run" } else { "planned" }, Some(d), "")?;
+        if let Ok(Evidence::OwnerOverride { refused, reason }) = &d.verdict {
+            audit(
+                log,
+                "override",
+                Some(d),
+                &format!("{reason}; overrides: {refused}"),
+            )?;
+        }
     }
     if !plan.approved() {
         bail!("refused: nothing was deleted (every id needs evidence; see REFUSED above)");
@@ -359,7 +385,10 @@ pub async fn run_delete<O: CloudOps>(
                 )));
             }
         };
-        let d = delete_guard::recheck(id, &fresh, &targets, args.manifest.as_ref());
+        let d = delete_guard::apply_override(
+            delete_guard::recheck(id, &fresh, &targets, args.manifest.as_ref()),
+            ov.as_ref(),
+        );
         if let Err(r) = &d.verdict {
             audit(log, "refused_on_recheck", Some(&d), &r.to_string())?;
             bail!(
@@ -777,6 +806,8 @@ mod tests {
             manifest: None,
             manifest_source: None,
             yes_delete: yes,
+            override_ids: vec![],
+            override_reason: None,
         }
     }
 
@@ -1205,6 +1236,59 @@ mod tests {
         );
         assert!(r.out.contains("SHA-256 + size"), "{}", r.out);
         assert!(events(&r).contains(&"verified".to_string()));
+    }
+
+    #[tokio::test]
+    async fn owner_override_recycles_only_the_named_refused_id() {
+        let f = Fake::default();
+        f.add(
+            "odd",
+            "VID_9_00_001.insv",
+            vec![part("VID_9_00_001.insv", 7, None)],
+        );
+        f.add(
+            "other",
+            "VID_8_00_001.insv",
+            vec![part("VID_8_00_001.insv", 7, None)],
+        );
+        let reason = "Helio, 2026-12-19 8:47 PM ET: get rid of them";
+        // Bad override arguments stop the run before any call.
+        let mut a = args(&["odd"], true);
+        a.override_ids = vec!["other".into()];
+        a.override_reason = Some(reason.into());
+        assert!(run(&f, a)
+            .await
+            .res
+            .unwrap_err()
+            .to_string()
+            .contains("not one of this run"));
+        // A named override plus an unnamed refused id: the whole run is refused.
+        let mut a = args(&["odd", "other"], true);
+        a.override_ids = vec!["odd".into()];
+        a.override_reason = Some(reason.into());
+        let r = run(&f, a).await;
+        assert!(r.res.is_err() && f.recycles().is_empty(), "{}", r.out);
+        assert!(r.out.contains("OWNER OVERRIDE"), "{}", r.out);
+        // Only the named id: recycled, verified, and the override is audited.
+        let mut a = args(&["odd"], true);
+        a.override_ids = vec!["odd".into()];
+        a.override_reason = Some(reason.into());
+        let r = run(&f, a).await;
+        assert_eq!(
+            *r.res.as_ref().unwrap(),
+            vec![MediaId("odd".into())],
+            "{}",
+            r.out
+        );
+        let ev = events(&r);
+        assert!(
+            ev.contains(&"override".to_string()) && ev.contains(&"verified".to_string()),
+            "{ev:?}"
+        );
+        let ov = r.audit.iter().find(|e| e["event"] == "override").unwrap();
+        assert!(ov.to_string().contains("get rid of them"), "{ov}");
+        let start = r.audit.iter().find(|e| e["event"] == "run_start").unwrap();
+        assert!(start.to_string().contains("override_reason"), "{start}");
     }
 
     #[tokio::test]
