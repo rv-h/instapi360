@@ -396,6 +396,14 @@ pub async fn run_delete<O: CloudOps>(
                 ids_text(&done)
             );
         }
+        if let Ok(Evidence::OwnerOverride { refused, reason }) = &d.verdict {
+            audit(
+                log,
+                "override",
+                Some(&d),
+                &format!("on re-check: {reason}; overrides: {refused}"),
+            )?;
+        }
         audit(log, "intent", Some(&d), "to_recycle")?;
         if let Err(e) = ops.recycle(s, id).await {
             audit_or_warn(log, "failed", Some(&d), &e.to_string());
@@ -1269,6 +1277,18 @@ mod tests {
         let r = run(&f, a).await;
         assert!(r.res.is_err() && f.recycles().is_empty(), "{}", r.out);
         assert!(r.out.contains("OWNER OVERRIDE"), "{}", r.out);
+        // Dry run with an override: shown and audited, nothing called.
+        let mut a = args(&["odd"], false);
+        a.override_ids = vec!["odd".into()];
+        a.override_reason = Some(reason.into());
+        let r = run(&f, a).await;
+        assert!(r.res.as_ref().unwrap().is_empty() && f.recycles().is_empty());
+        assert!(
+            r.out.contains("OWNER OVERRIDE") && r.out.contains("DRY RUN"),
+            "{}",
+            r.out
+        );
+        assert_eq!(events(&r), vec!["run_start", "dry_run", "override"]);
         // Only the named id: recycled, verified, and the override is audited.
         let mut a = args(&["odd"], true);
         a.override_ids = vec!["odd".into()];
