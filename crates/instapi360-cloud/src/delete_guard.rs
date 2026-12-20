@@ -310,6 +310,86 @@ pub enum Evidence {
         /// `"SHA-256 + size"` (version 2).
         proof: &'static str,
     },
+    /// The owner told us to delete this id although the rules refuse it.
+    /// Only ids named with `--override-id` get this, never one that is not
+    /// found, and the refusal it overrides is kept for the audit log.
+    OwnerOverride {
+        /// What the rules said (the refusal being overridden).
+        refused: String,
+        /// The owner's words, date and time, as given on the command line.
+        reason: String,
+    },
+}
+
+/// At most this many ids may be overridden in one run.
+pub const MAX_OVERRIDES: usize = 2;
+
+/// Shortest accepted `--override-reason` (it must quote the owner's go).
+pub const MIN_OVERRIDE_REASON: usize = 20;
+
+/// Ids the owner explicitly ordered deleted despite a refusal, with why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Override {
+    pub ids: Vec<MediaId>,
+    pub reason: String,
+}
+
+/// Check `--override-id`/`--override-reason`: every override id must be one
+/// of this run's targets, at most [`MAX_OVERRIDES`], no repeats, and the
+/// reason at least [`MIN_OVERRIDE_REASON`] characters. No ids and no reason
+/// means no override.
+pub fn validate_override(
+    ids: &[String],
+    reason: Option<&str>,
+    targets: &[MediaId],
+) -> Result<Option<Override>, String> {
+    let reason = reason.map(str::trim).filter(|r| !r.is_empty());
+    match (ids.is_empty(), reason) {
+        (true, None) => return Ok(None),
+        (true, Some(_)) => return Err("--override-reason needs at least one --override-id".into()),
+        (false, None) => return Err("--override-id needs --override-reason".into()),
+        (false, Some(_)) => {}
+    }
+    let reason = reason.unwrap_or_default();
+    if reason.chars().count() < MIN_OVERRIDE_REASON {
+        return Err(format!(
+            "--override-reason must quote the owner's go (at least {MIN_OVERRIDE_REASON} characters)"
+        ));
+    }
+    if ids.len() > MAX_OVERRIDES {
+        return Err(format!(
+            "at most {MAX_OVERRIDES} ids may be overridden per run"
+        ));
+    }
+    let mut out: Vec<MediaId> = Vec::new();
+    for i in ids {
+        let id = MediaId(i.trim().to_string());
+        if !targets.contains(&id) {
+            return Err(format!("override id {} is not one of this run's ids", id.0));
+        }
+        if out.contains(&id) {
+            return Err(format!("override id {} is repeated", id.0));
+        }
+        out.push(id);
+    }
+    Ok(Some(Override {
+        ids: out,
+        reason: reason.to_string(),
+    }))
+}
+
+/// Turn a refusal into [`Evidence::OwnerOverride`] for an overridden id.
+/// Approved decisions keep their own evidence; a missing item stays refused.
+pub fn apply_override(mut d: Decision, ov: Option<&Override>) -> Decision {
+    if let (Some(ov), Err(r)) = (ov, &d.verdict) {
+        if *r != Refusal::NotFound && ov.ids.contains(&d.id) {
+            d.verdict = Ok(Evidence::OwnerOverride {
+                refused: r.to_string(),
+                reason: ov.reason.clone(),
+            });
+        }
+    }
+    d
 }
 
 impl fmt::Display for Evidence {
@@ -324,6 +404,9 @@ impl fmt::Display for Evidence {
                     "verified on the NAS ({} file(s), {proof})",
                     nas_paths.len()
                 )
+            }
+            Evidence::OwnerOverride { refused, reason } => {
+                write!(f, "OWNER OVERRIDE ({reason}); the rules said: {refused}")
             }
         }
     }
@@ -1411,6 +1494,82 @@ mod tests {
             &plan(&[id("t")], &cloud, Some(&wrong)).decisions[0].verdict,
             Err(Refusal::ManifestMismatch(w)) if w.contains("MD5 differs")
         ));
+    }
+
+    #[test]
+    fn override_rules() {
+        let t = vec![id("a"), id("b"), id("c")];
+        let r = "Helio, 2026-12-19 8:47 PM ET: get rid of them";
+        let ok = validate_override(&["a".into(), "b".into()], Some(r), &t)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok.ids, vec![id("a"), id("b")]);
+        assert_eq!(validate_override(&[], None, &t), Ok(None));
+        assert_eq!(validate_override(&[], Some("  "), &t), Ok(None));
+        for (ids, reason, want) in [
+            (vec![], Some(r), "needs at least one"),
+            (vec!["a"], None, "needs --override-reason"),
+            (vec!["a"], Some("too short"), "at least 20"),
+            (vec!["a", "b", "c"], Some(r), "at most 2"),
+            (vec!["z"], Some(r), "not one of this run's ids"),
+            (vec!["a", "a"], Some(r), "repeated"),
+        ] {
+            let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+            let e = validate_override(&ids, reason, &t).unwrap_err();
+            assert!(e.contains(want), "{e} !~ {want}");
+        }
+    }
+
+    #[test]
+    fn override_applies_only_to_named_refusals() {
+        let ov = Override {
+            ids: vec![id("t")],
+            reason: "Helio, 2026-12-19 8:47 PM ET: get rid of them".into(),
+        };
+        let cloud = vec![
+            item("t", vec![fp("a.insv", 10, None)]),
+            item("u", vec![fp("b.insv", 5, None)]),
+        ];
+        let p = plan(&[id("t"), id("u"), id("gone")], &cloud, None);
+        let d: Vec<Decision> = p
+            .decisions
+            .into_iter()
+            .map(|d| apply_override(d, Some(&ov)))
+            .collect();
+        match &d[0].verdict {
+            Ok(Evidence::OwnerOverride { refused, reason }) => {
+                assert!(refused.contains("MD5"), "{refused}");
+                assert!(reason.contains("get rid of them"));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Not named: still refused. Not found: refused even when named.
+        assert!(d[1].verdict.is_err());
+        let gone = Override {
+            ids: vec![id("gone")],
+            ..ov.clone()
+        };
+        let p = plan(&[id("gone")], &cloud, None);
+        assert_eq!(
+            apply_override(p.decisions[0].clone(), Some(&gone)).verdict,
+            Err(Refusal::NotFound)
+        );
+        // Approved ids keep their own evidence; no override changes nothing.
+        let cloud = vec![item("t", dup()), item("k", dup())];
+        let p = plan(&[id("t")], &cloud, None);
+        assert_eq!(
+            apply_override(p.decisions[0].clone(), Some(&ov)).verdict,
+            Ok(Evidence::CloudSibling { kept: id("k") })
+        );
+        let p = plan(&[id("u")], &[item("u", vec![fp("b.insv", 5, None)])], None);
+        assert!(apply_override(p.decisions[0].clone(), None)
+            .verdict
+            .is_err());
+        let e = Evidence::OwnerOverride {
+            refused: "x".into(),
+            reason: "y".into(),
+        };
+        assert!(e.to_string().starts_with("OWNER OVERRIDE (y)"));
     }
 
     #[test]
